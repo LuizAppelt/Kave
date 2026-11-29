@@ -1,7 +1,16 @@
 import { useEffect, useState } from 'react';
 import { HomeView } from './components/HomeView';
 import { RoomView } from './components/RoomView';
-import type { InputProfile, RecentRoom } from './types';
+import { applyThemeToDocument } from './lib/theme';
+import {
+  DEFAULT_CUSTOM_THEME,
+  type CustomThemeColors,
+  type InputProfile,
+  type RecentRoom,
+  type ThemeId,
+} from './types';
+
+const VALID_THEMES: ThemeId[] = ['cyber-nocturne', 'obsidian', 'ember', 'echo', 'custom'];
 
 const DEFAULT_RECENT_ROOMS: RecentRoom[] = [
   { id: 'SQUAD1', label: 'Squad', lastJoined: Date.now() - 3600_000 },
@@ -27,6 +36,24 @@ export default function App() {
   const [sfxEnabled, setSfxEnabled] = useState<boolean>(
     () => localStorage.getItem('kave_sfx') !== '0'
   );
+  const [theme, setTheme] = useState<ThemeId>(() => {
+    const saved = localStorage.getItem('kave_theme') as ThemeId | null;
+    return saved && VALID_THEMES.includes(saved) ? saved : 'cyber-nocturne';
+  });
+  const [customTheme, setCustomTheme] = useState<CustomThemeColors>(() => {
+    try {
+      const saved = localStorage.getItem('kave_custom_theme');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.primary && parsed?.secondary && parsed?.tertiary) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+    return DEFAULT_CUSTOM_THEME;
+  });
   const [recentRooms, setRecentRooms] = useState<RecentRoom[]>(() => {
     try {
       const saved = localStorage.getItem('kave_rooms');
@@ -56,11 +83,18 @@ export default function App() {
 
   useEffect(() => {
     localStorage.setItem('kave_fps', fpsMode ? '1' : '0');
+    document.documentElement.classList.toggle('fps-mode', fpsMode);
   }, [fpsMode]);
 
   useEffect(() => {
     localStorage.setItem('kave_sfx', sfxEnabled ? '1' : '0');
   }, [sfxEnabled]);
+
+  useEffect(() => {
+    localStorage.setItem('kave_theme', theme);
+    localStorage.setItem('kave_custom_theme', JSON.stringify(customTheme));
+    applyThemeToDocument(theme, customTheme);
+  }, [theme, customTheme]);
 
   useEffect(() => {
     localStorage.setItem('kave_rooms', JSON.stringify(recentRooms));
@@ -118,6 +152,10 @@ export default function App() {
       onToggleFpsMode={() => setFpsMode((v) => !v)}
       sfxEnabled={sfxEnabled}
       onToggleSfx={() => setSfxEnabled((v) => !v)}
+      theme={theme}
+      onChangeTheme={setTheme}
+      customTheme={customTheme}
+      onChangeCustomTheme={setCustomTheme}
       recentRooms={recentRooms}
       onRemoveRecentRoom={handleRemoveRecentRoom}
       onJoinRoom={handleJoinRoom}

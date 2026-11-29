@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import {
+  Activity,
   Check,
   Copy,
   Film,
@@ -12,7 +13,9 @@ import {
   MonitorOff,
   MonitorUp,
   PhoneOff,
+  Radio,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Subtitles,
   Users,
@@ -20,10 +23,17 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { KaveWordmark } from './KaveLogo';
 import type { ChatMessage, InputProfile, Participant, StreamSettings } from '../types';
 import { createMicSession, preferStereoOpusSdp, type MicSession } from '../lib/audio';
 import { srtToVttBlobUrl } from '../lib/srt';
 import { getAvatarStyle, sfx } from '../lib/sfx';
+import { bindTauriCallControls, isTauriEnv } from '../lib/tauri';
+import {
+  collectWebRTCStats,
+  type ConnectionStats,
+  type StatsPrevSample,
+} from '../lib/webrtcStats';
 
 const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
 
@@ -53,29 +63,97 @@ interface RemoteAudioProps {
 }
 
 function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioProps) {
-  const ref = useRef<HTMLAudioElement | null>(null);
+  const outputRef = useRef<HTMLAudioElement | null>(null);
+  const sinkKeepAliveRef = useRef<HTMLAudioElement | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const useDirectFallbackRef = useRef(false);
 
+  // Route remote audio through a Web Audio GainNode so we support 0%–200% boost
+  // while keeping setSinkId() working on the final <audio> element.
   useEffect(() => {
-    if (ref.current) {
-      ref.current.srcObject = stream;
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioContext({ latencyHint: 'interactive' });
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = deafened ? 0 : Math.min(2, Math.max(0, volume / 100));
+      const dest = ctx.createMediaStreamDestination();
+      source.connect(gain);
+      gain.connect(dest);
+
+      audioCtxRef.current = ctx;
+      gainNodeRef.current = gain;
+      useDirectFallbackRef.current = false;
+
+      // Chromium/WebView2 requires an <audio> attached to the raw WebRTC stream to pull frames
+      if (sinkKeepAliveRef.current) {
+        sinkKeepAliveRef.current.srcObject = stream;
+        sinkKeepAliveRef.current.muted = true;
+      }
+      if (outputRef.current) {
+        outputRef.current.srcObject = dest.stream;
+        outputRef.current.volume = 1;
+        outputRef.current.muted = deafened;
+      }
+    } catch {
+      useDirectFallbackRef.current = true;
+      if (outputRef.current) {
+        outputRef.current.srcObject = stream;
+      }
     }
+
+    return () => {
+      gainNodeRef.current = null;
+      audioCtxRef.current = null;
+      if (ctx) ctx.close().catch(() => {});
+    };
   }, [stream]);
 
   useEffect(() => {
-    if (ref.current) {
-      ref.current.volume = deafened ? 0 : Math.min(1, Math.max(0, volume / 100));
-      ref.current.muted = deafened;
+    const normalized = Math.min(2, Math.max(0, volume / 100));
+    if (!useDirectFallbackRef.current && gainNodeRef.current && audioCtxRef.current) {
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      gainNodeRef.current.gain.setTargetAtTime(
+        deafened ? 0 : normalized,
+        audioCtxRef.current.currentTime,
+        0.015
+      );
+      if (outputRef.current) {
+        outputRef.current.muted = deafened;
+      }
+    } else if (outputRef.current) {
+      outputRef.current.volume = deafened ? 0 : Math.min(1, normalized);
+      outputRef.current.muted = deafened;
     }
   }, [volume, deafened]);
 
   useEffect(() => {
-    const el = ref.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    const el = outputRef.current as
+      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
+      | null;
     if (el && el.setSinkId && outputDeviceId) {
       el.setSinkId(outputDeviceId).catch(() => {});
     }
   }, [outputDeviceId]);
 
-  return <audio ref={ref} autoPlay playsInline />;
+  return (
+    <>
+      <audio ref={sinkKeepAliveRef} autoPlay playsInline muted className="hidden" />
+      <audio ref={outputRef} autoPlay playsInline />
+    </>
+  );
+}
+
+function formatBitrate(kbps: number) {
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)} Mbps`;
+  return `${kbps} kbps`;
+}
+
+function volStorageKey(name: string) {
+  return name.trim().toLowerCase();
 }
 
 /** Renders chat text with clickable http(s) links */
@@ -130,9 +208,36 @@ export function RoomView({
   const [chatInput, setChatInput] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
 
-  // Per-participant local volume (0..100)
-  const [volumes, setVolumes] = useState<Record<string, number>>({});
+  // Per-participant local volume (0..200), persisted by participant name
+  const [volumes, setVolumes] = useState<Record<string, number>>(() => {
+    try {
+      const saved = localStorage.getItem('kave_volumes');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
   const [openVolumeFor, setOpenVolumeFor] = useState<string | null>(null);
+
+  // Noise Gate (0 = disabled, 1..40 = threshold) & Push-to-Talk
+  const [noiseGate, setNoiseGate] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('kave_noise_gate') || '0');
+    return Number.isFinite(raw) ? Math.min(40, Math.max(0, raw)) : 0;
+  });
+  const [pttEnabled, setPttEnabled] = useState<boolean>(
+    () => localStorage.getItem('kave_ptt_enabled') === '1'
+  );
+  const [pttKey, setPttKey] = useState<string>(
+    () => localStorage.getItem('kave_ptt_key') || 'v'
+  );
+  const [capturingPttKey, setCapturingPttKey] = useState(false);
+  const [pttPressed, setPttPressed] = useState(false);
+  const [showAudioMenu, setShowAudioMenu] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+
+  // Connection & WebRTC Stats monitor
+  const [showStats, setShowStats] = useState(false);
+  const [connStats, setConnStats] = useState<ConnectionStats | null>(null);
 
   // Remote media streams
   const [remoteAudioStreams, setRemoteAudioStreams] = useState<Record<string, MediaStream>>({});
@@ -165,6 +270,41 @@ export function RoomView({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const chatOpenRef = useRef(chatOpen);
   const sfxEnabledRef = useRef(sfxEnabled);
+  const noiseGateRef = useRef(noiseGate);
+  const pttEnabledRef = useRef(pttEnabled);
+  const pttPressedRef = useRef(pttPressed);
+  const pttReleaseUntilRef = useRef(0);
+  const gateHoldUntilRef = useRef(0);
+  const showAudioMenuRef = useRef(showAudioMenu);
+  const statsPrevRef = useRef<Map<string, StatsPrevSample>>(new Map());
+  const toggleMuteRef = useRef<() => void>(() => {});
+  const toggleDeafenRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    localStorage.setItem('kave_volumes', JSON.stringify(volumes));
+  }, [volumes]);
+
+  useEffect(() => {
+    noiseGateRef.current = noiseGate;
+    localStorage.setItem('kave_noise_gate', String(noiseGate));
+  }, [noiseGate]);
+
+  useEffect(() => {
+    pttEnabledRef.current = pttEnabled;
+    localStorage.setItem('kave_ptt_enabled', pttEnabled ? '1' : '0');
+    if (!pttEnabled) {
+      setPttPressed(false);
+      pttPressedRef.current = false;
+    }
+  }, [pttEnabled]);
+
+  useEffect(() => {
+    localStorage.setItem('kave_ptt_key', pttKey);
+  }, [pttKey]);
+
+  useEffect(() => {
+    showAudioMenuRef.current = showAudioMenu;
+  }, [showAudioMenu]);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -293,13 +433,36 @@ export function RoomView({
         speakInterval = window.setInterval(() => {
           if (!micSessionRef.current) return;
           const track = micSessionRef.current.outputStream.getAudioTracks()[0];
-          const isSpeaking = Boolean(track?.enabled) && micSessionRef.current.getLevel() > 12;
+          const level = micSessionRef.current.getLevel();
+          if (showAudioMenuRef.current) {
+            setMicLevel(level);
+          }
+
+          const now = Date.now();
+          let gateOpen = true;
+
+          if (pttEnabledRef.current) {
+            if (pttPressedRef.current) {
+              pttReleaseUntilRef.current = now + 180;
+            }
+            gateOpen = pttPressedRef.current || now < pttReleaseUntilRef.current;
+          } else if (noiseGateRef.current > 0) {
+            if (level >= noiseGateRef.current) {
+              gateHoldUntilRef.current = now + 280;
+            }
+            gateOpen = level >= noiseGateRef.current || now < gateHoldUntilRef.current;
+          }
+
+          micSessionRef.current.setGateOpen(gateOpen);
+
+          const isSpeaking =
+            Boolean(track?.enabled) && gateOpen && level > Math.max(12, noiseGateRef.current);
           if (isSpeaking !== lastSpeaking) {
             lastSpeaking = isSpeaking;
             setSelfSpeaking(isSpeaking);
             socketRef.current?.emit('update-status', { speaking: isSpeaking });
           }
-        }, 120);
+        }, 60);
       } catch {
         // Listen-only fallback
       }
@@ -485,21 +648,84 @@ export function RoomView({
     });
   }, [muted]);
 
-  // Keyboard shortcuts: M (mute), D (deafen), C (chat)
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
+    toggleMuteRef.current = toggleMute;
+  }, [toggleMute]);
+
+  useEffect(() => {
+    toggleDeafenRef.current = toggleDeafen;
+  }, [toggleDeafen]);
+
+  // Bind Tauri System Tray actions & Global Shortcuts (Ctrl+Shift+M / Ctrl+Shift+D)
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | null = null;
+
+    bindTauriCallControls({
+      onToggleMute: () => toggleMuteRef.current(),
+      onToggleDeafen: () => toggleDeafenRef.current(),
+    }).then((fn) => {
+      if (disposed) fn();
+      else cleanup = fn;
+    });
+
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
+
+  // Poll WebRTC getStats() only when stats popover is open or video is active
+  useEffect(() => {
+    const shouldPoll = showStats || sharingMode !== null || remoteVideoStream !== null;
+    if (!shouldPoll) return;
+
+    let cancelled = false;
+    const sample = async () => {
+      const next = await collectWebRTCStats(peersRef.current, statsPrevRef.current);
+      if (!cancelled) setConnStats(next);
+    };
+
+    sample();
+    const id = window.setInterval(sample, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [showStats, sharingMode, remoteVideoStream]);
+
+  // Keyboard shortcuts: M (mute), D (deafen), C (chat), + Push-to-Talk key
+  useEffect(() => {
+    const isTypingTarget = (target: HTMLElement | null) =>
+      Boolean(
         target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.isContentEditable)
+      );
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (capturingPttKey) {
+        e.preventDefault();
+        if (e.key !== 'Escape') {
+          setPttKey(e.key.toLowerCase());
+        }
+        setCapturingPttKey(false);
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (isTypingTarget(e.target as HTMLElement | null)) return;
 
       const key = e.key.toLowerCase();
+      if (pttEnabled && key === pttKey && !e.repeat) {
+        e.preventDefault();
+        pttPressedRef.current = true;
+        setPttPressed(true);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
       if (key === 'm') {
         e.preventDefault();
         toggleMute();
@@ -511,9 +737,31 @@ export function RoomView({
         setChatOpen((v) => !v);
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!pttEnabled) return;
+      if (e.key.toLowerCase() === pttKey) {
+        pttPressedRef.current = false;
+        setPttPressed(false);
+      }
+    };
+
+    const onBlur = () => {
+      if (pttPressedRef.current) {
+        pttPressedRef.current = false;
+        setPttPressed(false);
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [toggleMute, toggleDeafen]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [toggleMute, toggleDeafen, pttEnabled, pttKey, capturingPttKey]);
 
   const stopSharing = useCallback(async () => {
     if (shareStreamRef.current) {
@@ -687,25 +935,25 @@ export function RoomView({
       />
 
       {/* Remote Audio Players */}
-      {Object.entries(remoteAudioStreams).map(([peerId, stream]) => (
-        <RemoteAudio
-          key={peerId}
-          stream={stream}
-          volume={volumes[peerId] ?? 100}
-          deafened={deafened}
-          outputDeviceId={selectedOutputId}
-        />
-      ))}
+      {Object.entries(remoteAudioStreams).map(([peerId, stream]) => {
+        const peer = participants.find((p) => p.id === peerId);
+        const volKey = peer ? volStorageKey(peer.name) : peerId;
+        const vol = volumes[volKey] ?? volumes[peerId] ?? 100;
+        return (
+          <RemoteAudio
+            key={peerId}
+            stream={stream}
+            volume={vol}
+            deafened={deafened}
+            outputDeviceId={selectedOutputId}
+          />
+        );
+      })}
 
       {/* Slim OLED Top Header */}
-      <header className="flex h-13 shrink-0 items-center justify-between border-b border-white/[0.07] bg-[#060608] px-4">
+      <header className="relative flex h-13 shrink-0 items-center justify-between border-b border-[var(--kave-border-subtle)] bg-[var(--kave-sidebar)] px-4">
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-white text-black font-black text-xs tracking-tighter">
-              k
-            </div>
-            <span className="text-sm font-bold tracking-tight text-white">kave</span>
-          </div>
+          <KaveWordmark size="sm" />
 
           <div className="h-4 w-px bg-white/[0.08]" />
 
@@ -723,14 +971,102 @@ export function RoomView({
             )}
           </button>
 
-          {/* Discord-style Voice Connected Status */}
-          <div className="hidden sm:flex items-center gap-1.5 text-xs">
-            <span className={`h-2 w-2 rounded-full ${connected ? pingColor : 'bg-amber-500'}`} />
-            <span className={connected ? 'text-emerald-400 font-medium' : 'text-zinc-400'}>
-              {connected ? 'Voz Conectada' : 'Conectando...'}
-            </span>
-            {pingMs !== null && (
-              <span className="font-mono text-zinc-500">• {pingMs}ms</span>
+          {/* Clickable Voice Connected + WebRTC Stats Monitor */}
+          <div className="relative hidden sm:block">
+            <button
+              onClick={() => setShowStats((v) => !v)}
+              className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors cursor-pointer ${
+                showStats
+                  ? 'border-indigo-500/40 bg-indigo-500/10'
+                  : 'border-transparent hover:border-white/[0.08] hover:bg-white/[0.03]'
+              }`}
+              title="Abrir monitor de conexão e WebRTC"
+            >
+              <span className={`h-2 w-2 rounded-full ${connected ? pingColor : 'bg-amber-500'}`} />
+              <span className={connected ? 'text-emerald-400 font-medium' : 'text-zinc-400'}>
+                {connected ? 'Voz Conectada' : 'Conectando...'}
+              </span>
+              {pingMs !== null && (
+                <span className="font-mono text-zinc-500">• {pingMs}ms</span>
+              )}
+              <Activity className="h-3 w-3 text-zinc-500 ml-0.5" />
+            </button>
+
+            {showStats && (
+              <div className="absolute left-0 top-full z-40 mt-2 w-72 rounded-2xl border border-white/[0.1] bg-[#09090c] p-3.5 shadow-2xl">
+                <div className="mb-2.5 flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                    <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                    Monitor de Conexão
+                  </div>
+                  <button
+                    onClick={() => setShowStats(false)}
+                    className="rounded p-0.5 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between text-zinc-400">
+                    <span>Ping Servidor</span>
+                    <span className="font-mono text-zinc-200">
+                      {pingMs !== null ? `${pingMs} ms` : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-zinc-400">
+                    <span>WebRTC RTT</span>
+                    <span className="font-mono text-zinc-200">
+                      {connStats?.rttMs !== null && connStats?.rttMs !== undefined
+                        ? `${connStats.rttMs} ms`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-zinc-400">
+                    <span>Áudio (Bitrate / Perda)</span>
+                    <span className="font-mono text-zinc-200">
+                      {connStats
+                        ? `${formatBitrate(connStats.audioBitrateKbps)} • ${connStats.audioPacketsLost} pkt`
+                        : '—'}
+                    </span>
+                  </div>
+
+                  {connStats?.videoInbound && (
+                    <div className="mt-2 rounded-xl border border-white/[0.07] bg-black/70 p-2 space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
+                        Vídeo Recebido {connStats.videoInbound.codec ? `(${connStats.videoInbound.codec})` : ''}
+                      </div>
+                      <div className="flex items-center justify-between font-mono text-zinc-200">
+                        <span>
+                          {connStats.videoInbound.width}x{connStats.videoInbound.height} @ {connStats.videoInbound.fps}fps
+                        </span>
+                        <span>{formatBitrate(connStats.videoInbound.bitrateKbps)}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {connStats?.videoOutbound && (
+                    <div className="mt-2 rounded-xl border border-white/[0.07] bg-black/70 p-2 space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                        Vídeo Enviado {connStats.videoOutbound.codec ? `(${connStats.videoOutbound.codec})` : ''}
+                      </div>
+                      <div className="flex items-center justify-between font-mono text-zinc-200">
+                        <span>
+                          {connStats.videoOutbound.width}x{connStats.videoOutbound.height} @ {connStats.videoOutbound.fps}fps
+                        </span>
+                        <span>{formatBitrate(connStats.videoOutbound.bitrateKbps)}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {isTauriEnv() && (
+                    <div className="mt-2 border-t border-white/[0.06] pt-2 text-[10px] text-zinc-500">
+                      Atalhos globais: <span className="font-mono text-zinc-300">Ctrl+Shift+M</span> (Mute) •{' '}
+                      <span className="font-mono text-zinc-300">Ctrl+Shift+D</span> (Deafen)
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -779,14 +1115,15 @@ export function RoomView({
               </div>
 
               {participants.map((p) => {
-                const vol = volumes[p.id] ?? 100;
+                const vKey = volStorageKey(p.name);
+                const vol = volumes[vKey] ?? volumes[p.id] ?? 100;
                 const isVolOpen = openVolumeFor === p.id;
                 return (
                   <div key={p.id} className="relative">
                     <button
                       onClick={() => setOpenVolumeFor(isVolOpen ? null : p.id)}
                       className="flex items-center gap-2.5 rounded-full border border-white/[0.1] bg-black/85 py-1.5 pl-1.5 pr-3 hover:border-white/[0.2] transition-colors cursor-pointer"
-                      title="Ajustar volume"
+                      title="Ajustar volume (0%–200%)"
                     >
                       <div
                         className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold uppercase ${getAvatarStyle(
@@ -809,14 +1146,18 @@ export function RoomView({
                         <input
                           type="range"
                           min={0}
-                          max={100}
+                          max={200}
                           value={vol}
                           onChange={(e) =>
-                            setVolumes((prev) => ({ ...prev, [p.id]: Number(e.target.value) }))
+                            setVolumes((prev) => ({ ...prev, [vKey]: Number(e.target.value) }))
                           }
                           className="h-1.5 w-28 accent-indigo-500 cursor-pointer"
                         />
-                        <span className="w-8 text-right text-[11px] font-mono text-zinc-400">
+                        <span
+                          className={`w-9 text-right text-[11px] font-mono ${
+                            vol > 100 ? 'text-amber-400' : 'text-zinc-400'
+                          }`}
+                        >
                           {vol}%
                         </span>
                       </div>
@@ -879,6 +1220,12 @@ export function RoomView({
                   controls
                   className="h-full w-full object-contain"
                 />
+                {connStats?.videoInbound && connStats.videoInbound.height > 0 && (
+                  <div className="pointer-events-none absolute top-3 right-3 rounded-full border border-white/[0.1] bg-black/80 px-3 py-1 font-mono text-[11px] text-zinc-300">
+                    {connStats.videoInbound.height}p • {connStats.videoInbound.fps}fps •{' '}
+                    {formatBitrate(connStats.videoInbound.bitrateKbps)}
+                  </div>
+                )}
               </div>
             ) : (
               /* Discord-Style AMOLED Participant Call Grid */
@@ -934,7 +1281,8 @@ export function RoomView({
 
                   {/* Remote Participant Cards */}
                   {participants.map((p) => {
-                    const vol = volumes[p.id] ?? 100;
+                    const vKey = volStorageKey(p.name);
+                    const vol = volumes[vKey] ?? volumes[p.id] ?? 100;
                     return (
                       <div
                         key={p.id}
@@ -974,23 +1322,27 @@ export function RoomView({
                           )}
                         </div>
 
-                        {/* Individual Volume Slider */}
-                        <div className="mt-4 flex w-full max-w-[180px] items-center gap-2 rounded-lg bg-black/70 px-2.5 py-1.5 border border-white/[0.06]">
+                        {/* Individual Volume Slider (0% - 200% boost) */}
+                        <div className="mt-4 flex w-full max-w-[190px] items-center gap-2 rounded-lg bg-black/70 px-2.5 py-1.5 border border-white/[0.06]">
                           <Volume2 className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
                           <input
                             type="range"
                             min={0}
-                            max={100}
+                            max={200}
                             value={vol}
                             onChange={(e) =>
                               setVolumes((prev) => ({
                                 ...prev,
-                                [p.id]: Number(e.target.value),
+                                [vKey]: Number(e.target.value),
                               }))
                             }
                             className="h-1 flex-1 accent-indigo-500 cursor-pointer"
                           />
-                          <span className="w-7 text-right text-[10px] font-mono text-zinc-500">
+                          <span
+                            className={`w-8 text-right text-[10px] font-mono ${
+                              vol > 100 ? 'text-amber-400' : 'text-zinc-500'
+                            }`}
+                          >
                             {vol}%
                           </span>
                         </div>
@@ -1010,6 +1362,102 @@ export function RoomView({
 
           {/* Centered Floating Bottom Dock */}
           <div className="absolute bottom-5 left-1/2 z-30 -translate-x-1/2">
+            {showAudioMenu && (
+              <div className="mb-2.5 w-80 rounded-2xl border border-white/[0.1] bg-[#0a0a0d] p-4 shadow-2xl space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
+                    Microfone & Captura
+                  </div>
+                  <button
+                    onClick={() => setShowAudioMenu(false)}
+                    className="rounded p-0.5 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Push-to-Talk */}
+                <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-black/70 px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <Radio className={`h-3.5 w-3.5 ${pttEnabled ? 'text-emerald-400' : 'text-zinc-500'}`} />
+                    <div>
+                      <div className="text-xs font-medium text-zinc-200">Push-to-Talk</div>
+                      <div className="text-[10px] text-zinc-500">Segure a tecla para falar</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {pttEnabled && (
+                      <button
+                        onClick={() => setCapturingPttKey(true)}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[11px] uppercase cursor-pointer ${
+                          capturingPttKey
+                            ? 'border-amber-500/60 bg-amber-500/20 text-amber-300'
+                            : 'border-white/[0.1] bg-white/[0.05] text-zinc-200 hover:border-white/[0.2]'
+                        }`}
+                        title="Clique para trocar a tecla de Push-to-Talk"
+                      >
+                        {capturingPttKey ? '...' : pttKey === ' ' ? 'ESP' : pttKey}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setPttEnabled((v) => !v)}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                        pttEnabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          : 'bg-white/[0.06] text-zinc-400 border border-white/[0.08]'
+                      }`}
+                    >
+                      {pttEnabled ? 'Ativo' : 'Off'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Adjustable Noise Gate */}
+                <div className={`space-y-1.5 ${pttEnabled ? 'opacity-45 pointer-events-none' : ''}`}>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">Noise Gate (corte de ruído)</span>
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      {noiseGate === 0 ? 'Desligado' : `${noiseGate}`}
+                    </span>
+                  </div>
+                  <div className="relative h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                    <div
+                      className={`h-full ${
+                        micLevel >= noiseGate ? 'bg-emerald-400' : 'bg-zinc-600'
+                      }`}
+                      style={{ width: `${Math.min(100, micLevel * 2.2)}%` }}
+                    />
+                    {noiseGate > 0 && (
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-amber-400"
+                        style={{ left: `${Math.min(100, noiseGate * 2.2)}%` }}
+                      />
+                    )}
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    value={noiseGate}
+                    onChange={(e) => setNoiseGate(Number(e.target.value))}
+                    className="h-1.5 w-full accent-amber-400 cursor-pointer"
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Deixe em 0 para áudio 100% aberto ou suba acima do ruído do teclado/ventilador.
+                  </p>
+                </div>
+
+                {isTauriEnv() && (
+                  <div className="border-t border-white/[0.06] pt-2 text-[10px] text-zinc-500">
+                    Atalhos globais (em jogos):{' '}
+                    <span className="font-mono text-zinc-300">Ctrl+Shift+M</span> Mute •{' '}
+                    <span className="font-mono text-zinc-300">Ctrl+Shift+D</span> Deafen
+                  </div>
+                )}
+              </div>
+            )}
+
             {showQualityMenu && (
               <div className="mb-2.5 flex items-center justify-center gap-3 rounded-2xl border border-white/[0.1] bg-[#0a0a0d] px-4 py-2.5 shadow-2xl">
                 <div className="flex items-center gap-1.5 text-xs text-zinc-400">
@@ -1053,11 +1501,31 @@ export function RoomView({
               </div>
             )}
 
+            {pttEnabled && (
+              <div className="mb-2 flex justify-center">
+                <div
+                  className={`rounded-full border px-3 py-0.5 text-[11px] font-medium ${
+                    pttPressed
+                      ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                      : 'border-white/[0.08] bg-black/85 text-zinc-400'
+                  }`}
+                >
+                  {pttPressed
+                    ? 'Transmitindo voz (PTT)'
+                    : `Segure [${pttKey === ' ' ? 'ESPAÇO' : pttKey.toUpperCase()}] para falar`}
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-[#09090c]/95 px-3 py-2 shadow-2xl">
-              {/* Mic (M) */}
+              {/* Mic (M / Ctrl+Shift+M) */}
               <button
                 onClick={toggleMute}
-                title={muted ? 'Ativar microfone (M)' : 'Mutar microfone (M)'}
+                title={
+                  muted
+                    ? `Ativar microfone (M${isTauriEnv() ? ' • Global: Ctrl+Shift+M' : ''})`
+                    : `Mutar microfone (M${isTauriEnv() ? ' • Global: Ctrl+Shift+M' : ''})`
+                }
                 className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   muted
                     ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
@@ -1067,10 +1535,14 @@ export function RoomView({
                 {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
               </button>
 
-              {/* Deafen (D) */}
+              {/* Deafen (D / Ctrl+Shift+D) */}
               <button
                 onClick={toggleDeafen}
-                title={deafened ? 'Reativar áudio (D)' : 'Ensurdecer (D)'}
+                title={
+                  deafened
+                    ? `Reativar áudio (D${isTauriEnv() ? ' • Global: Ctrl+Shift+D' : ''})`
+                    : `Ensurdecer (D${isTauriEnv() ? ' • Global: Ctrl+Shift+D' : ''})`
+                }
                 className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   deafened
                     ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
@@ -1078,6 +1550,22 @@ export function RoomView({
                 }`}
               >
                 {deafened ? <HeadphoneOff className="h-4 w-4" /> : <Headphones className="h-4 w-4" />}
+              </button>
+
+              {/* Noise Gate & PTT Menu */}
+              <button
+                onClick={() => {
+                  setShowAudioMenu((v) => !v);
+                  setShowQualityMenu(false);
+                }}
+                title="Noise Gate & Push-to-Talk"
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                  showAudioMenu || pttEnabled || noiseGate > 0
+                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                }`}
+              >
+                <SlidersHorizontal className="h-4 w-4" />
               </button>
 
               <div className="mx-1 h-5 w-px bg-white/[0.08]" />
