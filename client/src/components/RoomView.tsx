@@ -1,0 +1,1262 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { io, type Socket } from 'socket.io-client';
+import {
+  Check,
+  Copy,
+  Film,
+  Headphones,
+  HeadphoneOff,
+  MessageSquare,
+  Mic,
+  MicOff,
+  MonitorOff,
+  MonitorUp,
+  PhoneOff,
+  Send,
+  Sparkles,
+  Subtitles,
+  Users,
+  Volume2,
+  X,
+  Zap,
+} from 'lucide-react';
+import type { ChatMessage, InputProfile, Participant, StreamSettings } from '../types';
+import { createMicSession, preferStereoOpusSdp, type MicSession } from '../lib/audio';
+import { srtToVttBlobUrl } from '../lib/srt';
+import { getAvatarStyle, sfx } from '../lib/sfx';
+
+const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
+
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
+
+interface RoomViewProps {
+  roomId: string;
+  userName: string;
+  inputProfile: InputProfile;
+  onChangeInputProfile: (profile: InputProfile) => void;
+  selectedMicId: string;
+  selectedOutputId: string;
+  fpsMode: boolean;
+  onToggleFpsMode: () => void;
+  sfxEnabled: boolean;
+  onLeave: () => void;
+}
+
+interface RemoteAudioProps {
+  stream: MediaStream;
+  volume: number;
+  deafened: boolean;
+  outputDeviceId: string;
+}
+
+function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioProps) {
+  const ref = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (ref.current) {
+      ref.current.srcObject = stream;
+    }
+  }, [stream]);
+
+  useEffect(() => {
+    if (ref.current) {
+      ref.current.volume = deafened ? 0 : Math.min(1, Math.max(0, volume / 100));
+      ref.current.muted = deafened;
+    }
+  }, [volume, deafened]);
+
+  useEffect(() => {
+    const el = ref.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (el && el.setSinkId && outputDeviceId) {
+      el.setSinkId(outputDeviceId).catch(() => {});
+    }
+  }, [outputDeviceId]);
+
+  return <audio ref={ref} autoPlay playsInline />;
+}
+
+/** Renders chat text with clickable http(s) links */
+function renderMessageText(text: string) {
+  const parts = text.split(/(https?:\/\/[^\s]+)/g);
+  return parts.map((part, idx) =>
+    /^https?:\/\//.test(part) ? (
+      <a
+        key={idx}
+        href={part}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-indigo-400 underline underline-offset-2 hover:text-indigo-300 break-all"
+      >
+        {part}
+      </a>
+    ) : (
+      <span key={idx}>{part}</span>
+    )
+  );
+}
+
+function formatTime(ts: number) {
+  const d = new Date(ts);
+  return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
+export function RoomView({
+  roomId,
+  userName,
+  inputProfile,
+  onChangeInputProfile,
+  selectedMicId,
+  selectedOutputId,
+  fpsMode,
+  onToggleFpsMode,
+  sfxEnabled,
+  onLeave,
+}: RoomViewProps) {
+  const [connected, setConnected] = useState(false);
+  const [selfId, setSelfId] = useState<string>('');
+  const [participants, setParticipants] = useState<Participant[]>([]);
+  const [muted, setMuted] = useState(false);
+  const [deafened, setDeafened] = useState(false);
+  const [selfSpeaking, setSelfSpeaking] = useState(false);
+  const [pingMs, setPingMs] = useState<number | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Basic collapsible chat state
+  const [chatOpen, setChatOpen] = useState(false);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [unreadCount, setUnreadCount] = useState(0);
+
+  // Per-participant local volume (0..100)
+  const [volumes, setVolumes] = useState<Record<string, number>>({});
+  const [openVolumeFor, setOpenVolumeFor] = useState<string | null>(null);
+
+  // Remote media streams
+  const [remoteAudioStreams, setRemoteAudioStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteVideoStream, setRemoteVideoStream] = useState<{
+    peerId: string;
+    stream: MediaStream;
+  } | null>(null);
+
+  // Local sharing state (Screen Share or Local Video .mkv/.mp4)
+  const [sharingMode, setSharingMode] = useState<null | 'screen' | 'video'>(null);
+  const [streamSettings, setStreamSettings] = useState<StreamSettings>({
+    resolution: '1080p',
+    fps: 30,
+  });
+  const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
+  const [localVideoName, setLocalVideoName] = useState<string>('');
+  const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
+
+  // Refs
+  const socketRef = useRef<Socket | null>(null);
+  const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const micSessionRef = useRef<MicSession | null>(null);
+  const shareStreamRef = useRef<MediaStream | null>(null);
+  const localScreenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localFileVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const subInputRef = useRef<HTMLInputElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatOpenRef = useRef(chatOpen);
+  const sfxEnabledRef = useRef(sfxEnabled);
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) setUnreadCount(0);
+  }, [chatOpen]);
+
+  useEffect(() => {
+    sfxEnabledRef.current = sfxEnabled;
+  }, [sfxEnabled]);
+
+  useEffect(() => {
+    if (chatOpen) {
+      chatEndRef.current?.scrollIntoView({ behavior: fpsMode ? 'auto' : 'smooth' });
+    }
+  }, [messages, chatOpen, fpsMode]);
+
+  const tuneVideoSender = async (pc: RTCPeerConnection, fps: 30 | 60) => {
+    const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (!sender || !sender.track) return;
+    try {
+      if ('contentHint' in sender.track) {
+        sender.track.contentHint = 'motion';
+      }
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = fps === 60 ? 6_000_000 : 4_000_000;
+      params.encodings[0].maxFramerate = fps;
+      await sender.setParameters(params);
+    } catch {
+      // Ignore if restricted
+    }
+  };
+
+  const createPeer = useCallback((peerId: string, initiator: boolean) => {
+    const existing = peersRef.current.get(peerId);
+    if (existing) return existing;
+
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    peersRef.current.set(peerId, pc);
+
+    const micTrack = micSessionRef.current?.outputStream.getAudioTracks()[0];
+    if (micTrack) {
+      pc.addTrack(micTrack, micSessionRef.current!.outputStream);
+    }
+
+    if (shareStreamRef.current) {
+      shareStreamRef.current.getTracks().forEach((track) => {
+        pc.addTrack(track, shareStreamRef.current!);
+      });
+    }
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socketRef.current?.emit('webrtc-ice-candidate', {
+          to: peerId,
+          candidate: event.candidate,
+        });
+      }
+    };
+
+    pc.ontrack = (event) => {
+      const [stream] = event.streams;
+      if (!stream) return;
+
+      if (event.track.kind === 'video') {
+        setRemoteVideoStream({ peerId, stream });
+        event.track.onended = () => {
+          setRemoteVideoStream((curr) => (curr?.peerId === peerId ? null : curr));
+        };
+      } else if (event.track.kind === 'audio') {
+        setRemoteAudioStreams((prev) => ({ ...prev, [peerId]: stream }));
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        peersRef.current.delete(peerId);
+      }
+    };
+
+    if (initiator) {
+      pc.createOffer()
+        .then(async (offer) => {
+          if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+          await pc.setLocalDescription(offer);
+          socketRef.current?.emit('webrtc-offer', { to: peerId, offer });
+        })
+        .catch(() => {});
+    }
+
+    return pc;
+  }, []);
+
+  const renegotiateAll = useCallback(async () => {
+    for (const [peerId, pc] of peersRef.current.entries()) {
+      try {
+        await tuneVideoSender(pc, streamSettings.fps);
+        const offer = await pc.createOffer();
+        if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+        await pc.setLocalDescription(offer);
+        socketRef.current?.emit('webrtc-offer', { to: peerId, offer });
+      } catch {
+        // Ignore renegotiation race
+      }
+    }
+  }, [streamSettings.fps]);
+
+  // Connect Mic + Socket
+  useEffect(() => {
+    let active = true;
+    let speakInterval: number | null = null;
+    let pingInterval: number | null = null;
+
+    const init = async () => {
+      try {
+        const session = await createMicSession(inputProfile, selectedMicId || undefined);
+        if (!active) {
+          session.cleanup();
+          return;
+        }
+        micSessionRef.current = session;
+
+        let lastSpeaking = false;
+        speakInterval = window.setInterval(() => {
+          if (!micSessionRef.current) return;
+          const track = micSessionRef.current.outputStream.getAudioTracks()[0];
+          const isSpeaking = Boolean(track?.enabled) && micSessionRef.current.getLevel() > 12;
+          if (isSpeaking !== lastSpeaking) {
+            lastSpeaking = isSpeaking;
+            setSelfSpeaking(isSpeaking);
+            socketRef.current?.emit('update-status', { speaking: isSpeaking });
+          }
+        }, 120);
+      } catch {
+        // Listen-only fallback
+      }
+
+      if (!active) return;
+
+      const socket = io(SERVER_URL, { transports: ['websocket'] });
+      socketRef.current = socket;
+
+      socket.on('connect', () => {
+        setConnected(true);
+        socket.emit('join-room', { roomId, userName, muted: false, deafened: false });
+      });
+
+      socket.on('disconnect', () => setConnected(false));
+
+      socket.on(
+        'room-joined',
+        (data: {
+          roomId: string;
+          selfId: string;
+          participants: Participant[];
+          messages?: ChatMessage[];
+        }) => {
+          setSelfId(data.selfId);
+          setParticipants(data.participants);
+          if (data.messages) setMessages(data.messages);
+          if (sfxEnabledRef.current) sfx.join();
+          data.participants.forEach((p) => createPeer(p.id, true));
+        }
+      );
+
+      socket.on('user-joined', (participant: Participant) => {
+        setParticipants((prev) =>
+          prev.some((p) => p.id === participant.id) ? prev : [...prev, participant]
+        );
+        if (sfxEnabledRef.current) sfx.join();
+      });
+
+      socket.on('user-left', ({ id }: { id: string }) => {
+        setParticipants((prev) => prev.filter((p) => p.id !== id));
+        if (sfxEnabledRef.current) sfx.leave();
+        const pc = peersRef.current.get(id);
+        if (pc) {
+          pc.close();
+          peersRef.current.delete(id);
+        }
+        setRemoteAudioStreams((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setRemoteVideoStream((curr) => (curr?.peerId === id ? null : curr));
+      });
+
+      socket.on('user-status-updated', (updated: Participant) => {
+        setParticipants((prev) =>
+          prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p))
+        );
+        if (!updated.sharing) {
+          setRemoteVideoStream((curr) => (curr?.peerId === updated.id ? null : curr));
+        }
+      });
+
+      socket.on('chat-message', (msg: ChatMessage) => {
+        setMessages((prev) => [...prev, msg]);
+        if (!chatOpenRef.current && msg.senderId !== socket.id) {
+          setUnreadCount((c) => c + 1);
+          if (sfxEnabledRef.current) sfx.message();
+        }
+      });
+
+      socket.on('webrtc-offer', async ({ from, offer }) => {
+        const pc = createPeer(from, false);
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(offer));
+          const answer = await pc.createAnswer();
+          if (answer.sdp) answer.sdp = preferStereoOpusSdp(answer.sdp);
+          await pc.setLocalDescription(answer);
+          socket.emit('webrtc-answer', { to: from, answer });
+        } catch {
+          // Ignore glare
+        }
+      });
+
+      socket.on('webrtc-answer', async ({ from, answer }) => {
+        const pc = peersRef.current.get(from);
+        if (!pc) return;
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        } catch {
+          // Ignore invalid state
+        }
+      });
+
+      socket.on('webrtc-ice-candidate', async ({ from, candidate }) => {
+        const pc = peersRef.current.get(from);
+        if (!pc || !candidate) return;
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch {
+          // Ignore early candidate
+        }
+      });
+
+      pingInterval = window.setInterval(() => {
+        const start = Date.now();
+        socket.emit('ping-check', start, () => {
+          setPingMs(Date.now() - start);
+        });
+      }, 4000);
+    };
+
+    init();
+
+    return () => {
+      active = false;
+      if (speakInterval) clearInterval(speakInterval);
+      if (pingInterval) clearInterval(pingInterval);
+      socketRef.current?.emit('leave-room');
+      socketRef.current?.disconnect();
+      peersRef.current.forEach((pc) => pc.close());
+      peersRef.current.clear();
+      micSessionRef.current?.cleanup();
+      shareStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, [roomId, userName, selectedMicId, createPeer]);
+
+  const handleSwitchInputProfile = async (nextProfile: InputProfile) => {
+    if (nextProfile === inputProfile) return;
+    onChangeInputProfile(nextProfile);
+
+    try {
+      const nextSession = await createMicSession(nextProfile, selectedMicId || undefined);
+      const nextTrack = nextSession.outputStream.getAudioTracks()[0];
+      if (nextTrack) {
+        nextTrack.enabled = !muted && !deafened;
+      }
+
+      const oldTrack = micSessionRef.current?.outputStream.getAudioTracks()[0];
+
+      for (const pc of peersRef.current.values()) {
+        const sender = pc
+          .getSenders()
+          .find((s) => s.track && oldTrack && s.track.id === oldTrack.id);
+        if (sender && nextTrack) {
+          await sender.replaceTrack(nextTrack);
+        }
+      }
+
+      micSessionRef.current?.cleanup();
+      micSessionRef.current = nextSession;
+    } catch {
+      // Keep previous session if device fails
+    }
+  };
+
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const nextMuted = !prev;
+      const track = micSessionRef.current?.outputStream.getAudioTracks()[0];
+      if (track) track.enabled = !nextMuted && !deafened;
+      socketRef.current?.emit('update-status', { muted: nextMuted });
+      if (sfxEnabledRef.current) {
+        if (nextMuted) sfx.mute();
+        else sfx.unmute();
+      }
+      return nextMuted;
+    });
+  }, [deafened]);
+
+  const toggleDeafen = useCallback(() => {
+    setDeafened((prev) => {
+      const nextDeafened = !prev;
+      const track = micSessionRef.current?.outputStream.getAudioTracks()[0];
+      if (track) track.enabled = !muted && !nextDeafened;
+      socketRef.current?.emit('update-status', { deafened: nextDeafened });
+      if (sfxEnabledRef.current) {
+        if (nextDeafened) sfx.mute();
+        else sfx.unmute();
+      }
+      return nextDeafened;
+    });
+  }, [muted]);
+
+  // Keyboard shortcuts: M (mute), D (deafen), C (chat)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'm') {
+        e.preventDefault();
+        toggleMute();
+      } else if (key === 'd') {
+        e.preventDefault();
+        toggleDeafen();
+      } else if (key === 'c') {
+        e.preventDefault();
+        setChatOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toggleMute, toggleDeafen]);
+
+  const stopSharing = useCallback(async () => {
+    if (shareStreamRef.current) {
+      const shareTrackIds = new Set(shareStreamRef.current.getTracks().map((t) => t.id));
+      for (const pc of peersRef.current.values()) {
+        pc.getSenders().forEach((sender) => {
+          if (sender.track && shareTrackIds.has(sender.track.id)) {
+            pc.removeTrack(sender);
+          }
+        });
+      }
+      shareStreamRef.current.getTracks().forEach((t) => t.stop());
+      shareStreamRef.current = null;
+    }
+
+    if (localVideoUrl) {
+      URL.revokeObjectURL(localVideoUrl);
+      setLocalVideoUrl(null);
+      setLocalVideoName('');
+    }
+    if (subtitleUrl) {
+      URL.revokeObjectURL(subtitleUrl);
+      setSubtitleUrl(null);
+    }
+
+    setSharingMode(null);
+    socketRef.current?.emit('update-status', { sharing: null });
+    await renegotiateAll();
+  }, [localVideoUrl, subtitleUrl, renegotiateAll]);
+
+  const broadcastShareStream = async (stream: MediaStream, mode: 'screen' | 'video') => {
+    shareStreamRef.current = stream;
+    for (const pc of peersRef.current.values()) {
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+    }
+    setSharingMode(mode);
+    socketRef.current?.emit('update-status', { sharing: mode });
+    await renegotiateAll();
+  };
+
+  const startScreenShare = async () => {
+    setShowQualityMenu(false);
+    if (sharingMode) await stopSharing();
+
+    const height = streamSettings.resolution === '1080p' ? 1080 : 720;
+    const width = streamSettings.resolution === '1080p' ? 1920 : 1280;
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: width },
+          height: { ideal: height },
+          frameRate: { ideal: streamSettings.fps, max: streamSettings.fps },
+        },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        } as MediaTrackConstraints,
+      });
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          stopSharing();
+        };
+      }
+
+      await broadcastShareStream(stream, 'screen');
+    } catch {
+      // User cancelled picker
+    }
+  };
+
+  useEffect(() => {
+    if (sharingMode === 'screen' && localScreenVideoRef.current && shareStreamRef.current) {
+      localScreenVideoRef.current.srcObject = shareStreamRef.current;
+    }
+  }, [sharingMode]);
+
+  useEffect(() => {
+    if (remoteVideoRef.current && remoteVideoStream) {
+      remoteVideoRef.current.srcObject = remoteVideoStream.stream;
+    }
+  }, [remoteVideoStream]);
+
+  const handleLocalFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (sharingMode) await stopSharing();
+
+    const url = URL.createObjectURL(file);
+    setLocalVideoUrl(url);
+    setLocalVideoName(file.name);
+    setSharingMode('video');
+  };
+
+  const handleLocalVideoLoaded = async () => {
+    const videoEl = localFileVideoRef.current as
+      | (HTMLVideoElement & { captureStream?: () => MediaStream })
+      | null;
+    if (!videoEl || !videoEl.captureStream || shareStreamRef.current) return;
+
+    try {
+      const stream = videoEl.captureStream();
+      await broadcastShareStream(stream, 'video');
+    } catch {
+      // Fallback to local playback
+    }
+  };
+
+  const handleSubtitleSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
+    const isVtt = file.name.toLowerCase().endsWith('.vtt');
+    setSubtitleUrl(srtToVttBlobUrl(text, isVtt));
+  };
+
+  const handleSendMessage = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+    socketRef.current?.emit('chat-message', { text });
+    setChatInput('');
+  };
+
+  const handleCopyCode = () => {
+    navigator.clipboard?.writeText(roomId);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleLeaveCall = () => {
+    if (sfxEnabledRef.current) sfx.leave();
+    onLeave();
+  };
+
+  const hasActiveStage = sharingMode !== null || remoteVideoStream !== null;
+  const pingColor =
+    pingMs === null
+      ? 'bg-zinc-500'
+      : pingMs < 60
+      ? 'bg-emerald-500'
+      : pingMs < 130
+      ? 'bg-amber-400'
+      : 'bg-rose-500';
+
+  const totalCount = participants.length + 1;
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-black text-zinc-100 select-none">
+      {/* Hidden File Inputs */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,.mkv,.mp4,.webm"
+        onChange={handleLocalFileSelected}
+        className="hidden"
+      />
+      <input
+        ref={subInputRef}
+        type="file"
+        accept=".srt,.vtt"
+        onChange={handleSubtitleSelected}
+        className="hidden"
+      />
+
+      {/* Remote Audio Players */}
+      {Object.entries(remoteAudioStreams).map(([peerId, stream]) => (
+        <RemoteAudio
+          key={peerId}
+          stream={stream}
+          volume={volumes[peerId] ?? 100}
+          deafened={deafened}
+          outputDeviceId={selectedOutputId}
+        />
+      ))}
+
+      {/* Slim OLED Top Header */}
+      <header className="flex h-13 shrink-0 items-center justify-between border-b border-white/[0.07] bg-[#060608] px-4">
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-white text-black font-black text-xs tracking-tighter">
+              k
+            </div>
+            <span className="text-sm font-bold tracking-tight text-white">kave</span>
+          </div>
+
+          <div className="h-4 w-px bg-white/[0.08]" />
+
+          {/* Room Code Copy Pill */}
+          <button
+            onClick={handleCopyCode}
+            className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-black px-2.5 py-1 text-xs font-mono text-zinc-200 hover:border-white/[0.18] transition-colors cursor-pointer"
+            title="Copiar código da sala"
+          >
+            <span>{roomId}</span>
+            {copied ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="h-3.5 w-3.5 text-zinc-500" />
+            )}
+          </button>
+
+          {/* Discord-style Voice Connected Status */}
+          <div className="hidden sm:flex items-center gap-1.5 text-xs">
+            <span className={`h-2 w-2 rounded-full ${connected ? pingColor : 'bg-amber-500'}`} />
+            <span className={connected ? 'text-emerald-400 font-medium' : 'text-zinc-400'}>
+              {connected ? 'Voz Conectada' : 'Conectando...'}
+            </span>
+            {pingMs !== null && (
+              <span className="font-mono text-zinc-500">• {pingMs}ms</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 rounded-full border border-white/[0.07] bg-black px-2.5 py-1 text-xs text-zinc-400">
+            <Users className="h-3.5 w-3.5" />
+            <span>{totalCount}</span>
+          </div>
+
+          <button
+            onClick={onToggleFpsMode}
+            className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+              fpsMode
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                : 'border-white/[0.08] bg-black text-zinc-400 hover:text-zinc-200'
+            }`}
+            title="Modo FPS"
+          >
+            <Zap className="h-3.5 w-3.5" />
+            FPS
+          </button>
+        </div>
+      </header>
+
+      {/* Middle Area: Main Stage + Optional Collapsible Chat Drawer */}
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
+        {/* Main Viewport */}
+        <div className="relative flex flex-1 flex-col min-w-0 bg-black">
+          {/* Compact Floating Participant Pills (ONLY shown when watching a stream/video — Cinema Focus) */}
+          {hasActiveStage && (
+            <div className="absolute top-4 left-4 z-20 flex flex-col gap-2">
+              <div className="flex items-center gap-2.5 rounded-full border border-white/[0.1] bg-black/85 py-1.5 pl-1.5 pr-3">
+                <div
+                  className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold uppercase ${getAvatarStyle(
+                    userName
+                  )} ${selfSpeaking && !muted ? 'ring-2 ring-emerald-400' : ''}`}
+                >
+                  {(userName || 'K')[0]}
+                </div>
+                <span className="max-w-[110px] truncate text-xs font-medium text-zinc-100">
+                  {userName} <span className="text-zinc-500">(você)</span>
+                </span>
+                {muted && <MicOff className="h-3.5 w-3.5 text-rose-400" />}
+                {deafened && <HeadphoneOff className="h-3.5 w-3.5 text-rose-400" />}
+              </div>
+
+              {participants.map((p) => {
+                const vol = volumes[p.id] ?? 100;
+                const isVolOpen = openVolumeFor === p.id;
+                return (
+                  <div key={p.id} className="relative">
+                    <button
+                      onClick={() => setOpenVolumeFor(isVolOpen ? null : p.id)}
+                      className="flex items-center gap-2.5 rounded-full border border-white/[0.1] bg-black/85 py-1.5 pl-1.5 pr-3 hover:border-white/[0.2] transition-colors cursor-pointer"
+                      title="Ajustar volume"
+                    >
+                      <div
+                        className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold uppercase ${getAvatarStyle(
+                          p.name
+                        )} ${p.speaking && !p.muted ? 'ring-2 ring-emerald-400' : ''}`}
+                      >
+                        {(p.name || 'A')[0]}
+                      </div>
+                      <span className="max-w-[110px] truncate text-xs font-medium text-zinc-100">
+                        {p.name}
+                      </span>
+                      {p.muted && <MicOff className="h-3.5 w-3.5 text-rose-400" />}
+                      {p.deafened && <HeadphoneOff className="h-3.5 w-3.5 text-rose-400" />}
+                      <Volume2 className="h-3 w-3 text-zinc-500" />
+                    </button>
+
+                    {isVolOpen && (
+                      <div className="mt-1.5 flex items-center gap-2 rounded-xl border border-white/[0.1] bg-[#0a0a0d] px-3 py-2 shadow-2xl">
+                        <Volume2 className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={vol}
+                          onChange={(e) =>
+                            setVolumes((prev) => ({ ...prev, [p.id]: Number(e.target.value) }))
+                          }
+                          className="h-1.5 w-28 accent-indigo-500 cursor-pointer"
+                        />
+                        <span className="w-8 text-right text-[11px] font-mono text-zinc-400">
+                          {vol}%
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Stage Content */}
+          <div className="flex flex-1 items-center justify-center p-4 pb-24 min-h-0">
+            {sharingMode === 'screen' ? (
+              <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-black">
+                <video
+                  ref={localScreenVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="h-full w-full object-contain"
+                />
+                <div className="absolute bottom-3 left-3 rounded-full bg-black/80 px-3 py-1 text-[11px] font-medium text-amber-300 border border-amber-500/30">
+                  Transmitindo tela • {streamSettings.resolution} {streamSettings.fps}fps
+                </div>
+              </div>
+            ) : sharingMode === 'video' && localVideoUrl ? (
+              <div className="relative flex h-full w-full flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-black">
+                <video
+                  ref={localFileVideoRef}
+                  src={localVideoUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  onLoadedMetadata={handleLocalVideoLoaded}
+                  className="h-full w-full object-contain"
+                >
+                  {subtitleUrl && (
+                    <track label="Legenda" kind="subtitles" src={subtitleUrl} default />
+                  )}
+                </video>
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full bg-black/85 px-3.5 py-1 text-xs text-zinc-200 border border-white/[0.1]">
+                  <Film className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="max-w-[240px] truncate">{localVideoName}</span>
+                  <button
+                    onClick={() => subInputRef.current?.click()}
+                    className="ml-1 flex items-center gap-1 rounded-full bg-white/[0.08] px-2.5 py-0.5 text-[11px] text-indigo-300 hover:bg-white/[0.14] cursor-pointer"
+                    title="Carregar legenda .srt ou .vtt"
+                  >
+                    <Subtitles className="h-3 w-3" />
+                    Legenda
+                  </button>
+                </div>
+              </div>
+            ) : remoteVideoStream ? (
+              <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-black">
+                <video
+                  ref={remoteVideoRef}
+                  autoPlay
+                  playsInline
+                  controls
+                  className="h-full w-full object-contain"
+                />
+              </div>
+            ) : (
+              /* Discord-Style AMOLED Participant Call Grid */
+              <div className="flex w-full max-w-4xl flex-col items-center justify-center gap-6 px-4">
+                <div
+                  className={`grid w-full gap-4 ${
+                    totalCount === 1
+                      ? 'max-w-sm grid-cols-1'
+                      : totalCount === 2
+                      ? 'max-w-2xl grid-cols-1 sm:grid-cols-2'
+                      : 'grid-cols-2 lg:grid-cols-3'
+                  }`}
+                >
+                  {/* Self Card */}
+                  <div
+                    className={`relative flex flex-col items-center justify-center rounded-2xl border bg-[#09090c] p-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ${
+                      selfSpeaking && !muted
+                        ? 'border-emerald-500/70'
+                        : 'border-white/[0.08]'
+                    }`}
+                  >
+                    <div
+                      className={`mb-4 flex h-18 w-18 items-center justify-center rounded-full border text-xl font-bold uppercase ${getAvatarStyle(
+                        userName
+                      )} ${
+                        selfSpeaking && !muted
+                          ? 'ring-2 ring-emerald-400 ring-offset-4 ring-offset-[#09090c]'
+                          : ''
+                      }`}
+                    >
+                      {(userName || 'K')[0]}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
+                      <span className="truncate max-w-[160px]">{userName}</span>
+                      <span className="text-xs font-normal text-zinc-500">(você)</span>
+                    </div>
+                    <div className="mt-2 flex items-center gap-2 text-xs text-zinc-500">
+                      {muted ? (
+                        <span className="flex items-center gap-1 text-rose-400">
+                          <MicOff className="h-3.5 w-3.5" /> Mutado
+                        </span>
+                      ) : deafened ? (
+                        <span className="flex items-center gap-1 text-rose-400">
+                          <HeadphoneOff className="h-3.5 w-3.5" /> Áudio desligado
+                        </span>
+                      ) : selfSpeaking ? (
+                        <span className="text-emerald-400 font-medium">Falando</span>
+                      ) : (
+                        <span>Na call</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Remote Participant Cards */}
+                  {participants.map((p) => {
+                    const vol = volumes[p.id] ?? 100;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`relative flex flex-col items-center justify-center rounded-2xl border bg-[#09090c] p-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ${
+                          p.speaking && !p.muted
+                            ? 'border-emerald-500/70'
+                            : 'border-white/[0.08]'
+                        }`}
+                      >
+                        <div
+                          className={`mb-4 flex h-18 w-18 items-center justify-center rounded-full border text-xl font-bold uppercase ${getAvatarStyle(
+                            p.name
+                          )} ${
+                            p.speaking && !p.muted
+                              ? 'ring-2 ring-emerald-400 ring-offset-4 ring-offset-[#09090c]'
+                              : ''
+                          }`}
+                        >
+                          {(p.name || 'A')[0]}
+                        </div>
+                        <div className="truncate max-w-[180px] text-sm font-semibold text-white">
+                          {p.name}
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-2 text-xs text-zinc-500">
+                          {p.muted ? (
+                            <span className="flex items-center gap-1 text-rose-400">
+                              <MicOff className="h-3.5 w-3.5" /> Mutado
+                            </span>
+                          ) : p.deafened ? (
+                            <span className="flex items-center gap-1 text-rose-400">
+                              <HeadphoneOff className="h-3.5 w-3.5" /> Áudio desligado
+                            </span>
+                          ) : p.speaking ? (
+                            <span className="text-emerald-400 font-medium">Falando</span>
+                          ) : (
+                            <span>Na call</span>
+                          )}
+                        </div>
+
+                        {/* Individual Volume Slider */}
+                        <div className="mt-4 flex w-full max-w-[180px] items-center gap-2 rounded-lg bg-black/70 px-2.5 py-1.5 border border-white/[0.06]">
+                          <Volume2 className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={vol}
+                            onChange={(e) =>
+                              setVolumes((prev) => ({
+                                ...prev,
+                                [p.id]: Number(e.target.value),
+                              }))
+                            }
+                            className="h-1 flex-1 accent-indigo-500 cursor-pointer"
+                          />
+                          <span className="w-7 text-right text-[10px] font-mono text-zinc-500">
+                            {vol}%
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {participants.length === 0 && (
+                  <p className="text-xs text-zinc-500">
+                    Envie o código <span className="font-mono text-zinc-300">{roomId}</span> para seus amigos entrarem na sala.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Centered Floating Bottom Dock */}
+          <div className="absolute bottom-5 left-1/2 z-30 -translate-x-1/2">
+            {showQualityMenu && (
+              <div className="mb-2.5 flex items-center justify-center gap-3 rounded-2xl border border-white/[0.1] bg-[#0a0a0d] px-4 py-2.5 shadow-2xl">
+                <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+                  <span>Resolução:</span>
+                  {(['720p', '1080p'] as const).map((res) => (
+                    <button
+                      key={res}
+                      onClick={() => setStreamSettings((s) => ({ ...s, resolution: res }))}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                        streamSettings.resolution === res
+                          ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                          : 'bg-black text-zinc-400 border border-white/[0.08]'
+                      }`}
+                    >
+                      {res}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+                  <span>FPS:</span>
+                  {([30, 60] as const).map((fps) => (
+                    <button
+                      key={fps}
+                      onClick={() => setStreamSettings((s) => ({ ...s, fps }))}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                        streamSettings.fps === fps
+                          ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                          : 'bg-black text-zinc-400 border border-white/[0.08]'
+                      }`}
+                    >
+                      {fps}fps
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={startScreenShare}
+                  className="rounded-lg bg-amber-500 px-3.5 py-1 text-xs font-semibold text-black hover:bg-amber-400 cursor-pointer"
+                >
+                  Transmitir
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-[#09090c]/95 px-3 py-2 shadow-2xl">
+              {/* Mic (M) */}
+              <button
+                onClick={toggleMute}
+                title={muted ? 'Ativar microfone (M)' : 'Mutar microfone (M)'}
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                  muted
+                    ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                }`}
+              >
+                {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+              </button>
+
+              {/* Deafen (D) */}
+              <button
+                onClick={toggleDeafen}
+                title={deafened ? 'Reativar áudio (D)' : 'Ensurdecer (D)'}
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                  deafened
+                    ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                }`}
+              >
+                {deafened ? <HeadphoneOff className="h-4 w-4" /> : <Headphones className="h-4 w-4" />}
+              </button>
+
+              <div className="mx-1 h-5 w-px bg-white/[0.08]" />
+
+              {/* Input Profile Quick Switch */}
+              <div className="flex items-center rounded-full bg-black p-0.5 border border-white/[0.08]">
+                <button
+                  onClick={() => handleSwitchInputProfile('voice-isolation')}
+                  title="Isolamento de Voz"
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    inputProfile === 'voice-isolation'
+                      ? 'bg-indigo-500/25 text-indigo-200'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3 text-amber-400" />
+                  Isolamento
+                </button>
+                <button
+                  onClick={() => handleSwitchInputProfile('normal')}
+                  title="Normal"
+                  className={`rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    inputProfile === 'normal'
+                      ? 'bg-white/[0.1] text-white'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  Normal
+                </button>
+              </div>
+
+              <div className="mx-1 h-5 w-px bg-white/[0.08]" />
+
+              {/* Screen Share */}
+              {sharingMode === 'screen' ? (
+                <button
+                  onClick={stopSharing}
+                  title="Parar transmissão"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-amber-500/20 px-3.5 text-xs font-medium text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 transition-colors cursor-pointer"
+                >
+                  <MonitorOff className="h-4 w-4" />
+                  Parar
+                </button>
+              ) : (
+                <button
+                  onClick={() => setShowQualityMenu((v) => !v)}
+                  title="Compartilhar Tela"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.13] transition-colors cursor-pointer"
+                >
+                  <MonitorUp className="h-4 w-4 text-amber-400" />
+                  Tela
+                </button>
+              )}
+
+              {/* Local Video (.mkv / .mp4) */}
+              {sharingMode === 'video' ? (
+                <button
+                  onClick={stopSharing}
+                  title="Fechar vídeo"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-indigo-500/20 px-3.5 text-xs font-medium text-indigo-200 border border-indigo-500/40 hover:bg-indigo-500/30 transition-colors cursor-pointer"
+                >
+                  <Film className="h-4 w-4" />
+                  Fechar
+                </button>
+              ) : (
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Abrir vídeo do computador (.mkv, .mp4)"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.13] transition-colors cursor-pointer"
+                >
+                  <Film className="h-4 w-4 text-indigo-400" />
+                  Vídeo
+                </button>
+              )}
+
+              {/* Collapsible Chat Toggle (C) */}
+              <button
+                onClick={() => setChatOpen((v) => !v)}
+                title="Chat da sala (C)"
+                className={`relative flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                  chatOpen
+                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                }`}
+              >
+                <MessageSquare className="h-4 w-4" />
+                {unreadCount > 0 && !chatOpen && (
+                  <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-black">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              <div className="mx-1 h-5 w-px bg-white/[0.08]" />
+
+              {/* Disconnect */}
+              <button
+                onClick={handleLeaveCall}
+                title="Sair da sala"
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-500 transition-colors cursor-pointer"
+              >
+                <PhoneOff className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Collapsible Basic Chat Drawer */}
+        {chatOpen && (
+          <aside className="flex w-80 shrink-0 flex-col border-l border-white/[0.07] bg-[#060608]">
+            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+                Chat da Sala
+              </div>
+              <button
+                onClick={() => setChatOpen(false)}
+                className="rounded-lg p-1 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200 cursor-pointer"
+                title="Fechar chat (C)"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
+              {messages.length === 0 ? (
+                <p className="py-8 text-center text-xs text-zinc-600">
+                  Nenhuma mensagem ainda.
+                </p>
+              ) : (
+                messages.map((msg) => {
+                  const isSelf = msg.senderId === selfId;
+                  return (
+                    <div key={msg.id} className="flex flex-col gap-0.5">
+                      <div className="flex items-baseline gap-2">
+                        <span
+                          className={`text-xs font-semibold ${
+                            isSelf ? 'text-amber-400' : 'text-indigo-300'
+                          }`}
+                        >
+                          {msg.senderName}
+                        </span>
+                        <span className="text-[10px] text-zinc-600">
+                          {formatTime(msg.timestamp)}
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-zinc-200 break-words">
+                        {renderMessageText(msg.text)}
+                      </p>
+                    </div>
+                  );
+                })
+              )}
+              <div ref={chatEndRef} />
+            </div>
+
+            <form
+              onSubmit={handleSendMessage}
+              className="border-t border-white/[0.07] p-3 flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Enviar mensagem..."
+                maxLength={500}
+                className="flex-1 rounded-xl border border-white/[0.08] bg-black px-3 py-2 text-xs text-white placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!chatInput.trim()}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500 text-white hover:bg-indigo-400 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}
