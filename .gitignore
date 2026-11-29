@@ -8,6 +8,7 @@ dist/
 dist-ssr/
 build/
 *.tsbuildinfo
+client/src-tauri/target/
 
 # Variáveis de ambiente
 .env
