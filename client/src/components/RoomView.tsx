@@ -7,6 +7,7 @@ import {
   Film,
   Headphones,
   HeadphoneOff,
+  Lock,
   MessageSquare,
   Mic,
   MicOff,
@@ -15,6 +16,7 @@ import {
   PhoneOff,
   Radio,
   Send,
+  Settings2,
   SlidersHorizontal,
   Sparkles,
   Subtitles,
@@ -24,6 +26,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { KaveWordmark } from './KaveLogo';
+import {
+  buildRoomCodeWithSuffix,
+  getOrCreateUserSuffix,
+  sanitizeRoomPrefix,
+  stripUserSuffix,
+} from '../lib/social';
 import type { ChatMessage, InputProfile, Participant, StreamSettings } from '../types';
 import { createMicSession, preferStereoOpusSdp, type MicSession } from '../lib/audio';
 import { srtToVttBlobUrl } from '../lib/srt';
@@ -44,6 +52,9 @@ const ICE_SERVERS: RTCIceServer[] = [
 
 interface RoomViewProps {
   roomId: string;
+  initialRoomName?: string;
+  initialPassword?: string;
+  onRoomMetaUpdated?: (oldId: string, newId: string, newName: string) => void;
   userName: string;
   inputProfile: InputProfile;
   onChangeInputProfile: (profile: InputProfile) => void;
@@ -62,27 +73,36 @@ interface RemoteAudioProps {
   outputDeviceId: string;
 }
 
+let sharedRemoteAudioCtx: AudioContext | null = null;
+
+function getSharedRemoteAudioContext(): AudioContext {
+  if (!sharedRemoteAudioCtx || sharedRemoteAudioCtx.state === 'closed') {
+    sharedRemoteAudioCtx = new AudioContext({ latencyHint: 'interactive' });
+  }
+  return sharedRemoteAudioCtx;
+}
+
 function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioProps) {
   const outputRef = useRef<HTMLAudioElement | null>(null);
   const sinkKeepAliveRef = useRef<HTMLAudioElement | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
   const useDirectFallbackRef = useRef(false);
 
-  // Route remote audio through a Web Audio GainNode so we support 0%–200% boost
+  // Route remote audio through a single shared Web Audio Context + per-peer GainNode (0%–200%)
   // while keeping setSinkId() working on the final <audio> element.
   useEffect(() => {
-    let ctx: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    let dest: MediaStreamAudioDestinationNode | null = null;
     try {
-      ctx = new AudioContext({ latencyHint: 'interactive' });
-      const source = ctx.createMediaStreamSource(stream);
-      const gain = ctx.createGain();
+      const ctx = getSharedRemoteAudioContext();
+      source = ctx.createMediaStreamSource(stream);
+      gain = ctx.createGain();
       gain.gain.value = deafened ? 0 : Math.min(2, Math.max(0, volume / 100));
-      const dest = ctx.createMediaStreamDestination();
+      dest = ctx.createMediaStreamDestination();
       source.connect(gain);
       gain.connect(dest);
 
-      audioCtxRef.current = ctx;
       gainNodeRef.current = gain;
       useDirectFallbackRef.current = false;
 
@@ -105,20 +125,24 @@ function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioPr
 
     return () => {
       gainNodeRef.current = null;
-      audioCtxRef.current = null;
-      if (ctx) ctx.close().catch(() => {});
+      try {
+        source?.disconnect();
+        gain?.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
     };
   }, [stream]);
 
   useEffect(() => {
     const normalized = Math.min(2, Math.max(0, volume / 100));
-    if (!useDirectFallbackRef.current && gainNodeRef.current && audioCtxRef.current) {
-      if (audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume().catch(() => {});
+    if (!useDirectFallbackRef.current && gainNodeRef.current && sharedRemoteAudioCtx) {
+      if (sharedRemoteAudioCtx.state === 'suspended') {
+        sharedRemoteAudioCtx.resume().catch(() => {});
       }
       gainNodeRef.current.gain.setTargetAtTime(
         deafened ? 0 : normalized,
-        audioCtxRef.current.currentTime,
+        sharedRemoteAudioCtx.currentTime,
         0.015
       );
       if (outputRef.current) {
@@ -183,6 +207,9 @@ function formatTime(ts: number) {
 
 export function RoomView({
   roomId,
+  initialRoomName,
+  initialPassword,
+  onRoomMetaUpdated,
   userName,
   inputProfile,
   onChangeInputProfile,
@@ -195,6 +222,24 @@ export function RoomView({
 }: RoomViewProps) {
   const [connected, setConnected] = useState(false);
   const [selfId, setSelfId] = useState<string>('');
+  const [currentRoomId, setCurrentRoomId] = useState<string>(roomId);
+  const [roomName, setRoomName] = useState<string>(initialRoomName || `Sala #${roomId}`);
+  const [hasPassword, setHasPassword] = useState<boolean>(Boolean(initialPassword));
+  const [hostId, setHostId] = useState<string>('');
+  const [authPrompt, setAuthPrompt] = useState<{
+    roomId: string;
+    roomName?: string;
+    wrongPassword?: boolean;
+  } | null>(null);
+  const [authPasswordInput, setAuthPasswordInput] = useState('');
+  const [showEditRoomModal, setShowEditRoomModal] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editCode, setEditCode] = useState('');
+  const [editPassword, setEditPassword] = useState('');
+  const [editRemovePassword, setEditRemovePassword] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
@@ -279,6 +324,14 @@ export function RoomView({
   const statsPrevRef = useRef<Map<string, StatsPrevSample>>(new Map());
   const toggleMuteRef = useRef<() => void>(() => {});
   const toggleDeafenRef = useRef<() => void>(() => {});
+  const currentRoomIdRef = useRef<string>(roomId);
+  const initialRoomNameRef = useRef<string | undefined>(initialRoomName);
+  const passwordRef = useRef<string | undefined>(initialPassword);
+  const onRoomMetaUpdatedRef = useRef(onRoomMetaUpdated);
+
+  useEffect(() => {
+    onRoomMetaUpdatedRef.current = onRoomMetaUpdated;
+  }, [onRoomMetaUpdated]);
 
   useEffect(() => {
     localStorage.setItem('kave_volumes', JSON.stringify(volumes));
@@ -474,26 +527,81 @@ export function RoomView({
 
       socket.on('connect', () => {
         setConnected(true);
-        socket.emit('join-room', { roomId, userName, muted: false, deafened: false });
+        socket.emit('join-room', {
+          roomId: currentRoomIdRef.current,
+          userName,
+          roomName: initialRoomNameRef.current,
+          password: passwordRef.current,
+          muted: false,
+          deafened: false,
+        });
       });
 
       socket.on('disconnect', () => setConnected(false));
 
       socket.on(
+        'room-auth-required',
+        (data: { roomId: string; roomName?: string; wrongPassword?: boolean }) => {
+          setAuthPrompt({
+            roomId: data.roomId || currentRoomIdRef.current,
+            roomName: data.roomName,
+            wrongPassword: Boolean(data.wrongPassword),
+          });
+        }
+      );
+
+      socket.on(
         'room-joined',
         (data: {
           roomId: string;
+          roomName?: string;
+          hasPassword?: boolean;
+          hostId?: string;
           selfId: string;
           participants: Participant[];
           messages?: ChatMessage[];
         }) => {
+          setAuthPrompt(null);
+          setAuthPasswordInput('');
           setSelfId(data.selfId);
+          currentRoomIdRef.current = data.roomId;
+          setCurrentRoomId(data.roomId);
+          if (data.roomName) setRoomName(data.roomName);
+          if (typeof data.hasPassword === 'boolean') setHasPassword(data.hasPassword);
+          if (data.hostId) setHostId(data.hostId);
           setParticipants(data.participants);
           if (data.messages) setMessages(data.messages);
           if (sfxEnabledRef.current) sfx.join();
           data.participants.forEach((p) => createPeer(p.id, true));
         }
       );
+
+      socket.on(
+        'room-updated',
+        (data: {
+          oldRoomId?: string;
+          roomId: string;
+          roomName: string;
+          hasPassword?: boolean;
+          hostId?: string;
+        }) => {
+          const prevId = data.oldRoomId || currentRoomIdRef.current;
+          currentRoomIdRef.current = data.roomId;
+          setCurrentRoomId(data.roomId);
+          setRoomName(data.roomName);
+          if (typeof data.hasPassword === 'boolean') setHasPassword(data.hasPassword);
+          if (data.hostId) setHostId(data.hostId);
+          setEditSaving(false);
+          setEditError(null);
+          setShowEditRoomModal(false);
+          onRoomMetaUpdatedRef.current?.(prevId, data.roomId, data.roomName);
+        }
+      );
+
+      socket.on('room-error', (data: { error?: string; message?: string }) => {
+        setEditSaving(false);
+        setEditError(data?.error || data?.message || 'Não foi possível atualizar a sala.');
+      });
 
       socket.on('user-joined', (participant: Participant) => {
         setParticipants((prev) =>
@@ -589,7 +697,7 @@ export function RoomView({
       micSessionRef.current?.cleanup();
       shareStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, [roomId, userName, selectedMicId, createPeer]);
+  }, [userName, selectedMicId, createPeer]);
 
   const handleSwitchInputProfile = async (nextProfile: InputProfile) => {
     if (nextProfile === inputProfile) return;
@@ -894,9 +1002,78 @@ export function RoomView({
   };
 
   const handleCopyCode = () => {
-    navigator.clipboard?.writeText(roomId);
+    navigator.clipboard?.writeText(currentRoomId);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleAuthSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authPrompt) return;
+    const pwd = authPasswordInput.trim();
+    passwordRef.current = pwd;
+    socketRef.current?.emit('join-room', {
+      roomId: authPrompt.roomId,
+      userName,
+      roomName: initialRoomNameRef.current,
+      password: pwd,
+      muted,
+      deafened,
+    });
+  };
+
+  const [userSuffix] = useState<string>(() => getOrCreateUserSuffix());
+
+  const openEditRoomModal = () => {
+    setEditName(roomName);
+    setEditCode(stripUserSuffix(currentRoomId, userSuffix));
+    setEditPassword('');
+    setEditRemovePassword(false);
+    setEditError(null);
+    setEditSaving(false);
+    setShowEditRoomModal(true);
+  };
+
+  const handleSaveRoomEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = buildRoomCodeWithSuffix(editCode, userSuffix);
+    if (!cleanCode) {
+      setEditError('Informe um código válido para a sala.');
+      return;
+    }
+    const cleanName = editName.trim() || `Sala #${cleanCode}`;
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) {
+      setEditError('Sem conexão com o servidor.');
+      return;
+    }
+
+    setEditSaving(true);
+    setEditError(null);
+
+    const payload: {
+      name: string;
+      code: string;
+      password?: string;
+    } = {
+      name: cleanName,
+      code: cleanCode,
+    };
+
+    if (editRemovePassword) {
+      payload.password = '';
+    } else if (editPassword.trim()) {
+      payload.password = editPassword.trim();
+    }
+
+    socket.emit('room:update', payload, (res?: { ok?: boolean; error?: string }) => {
+      setEditSaving(false);
+      if (res && res.ok === false) {
+        setEditError(res.error || 'Não foi possível atualizar a sala.');
+      } else if (res && res.ok === true) {
+        setShowEditRoomModal(false);
+      }
+    });
   };
 
   const handleLeaveCall = () => {
@@ -957,19 +1134,46 @@ export function RoomView({
 
           <div className="h-4 w-px bg-white/[0.08]" />
 
-          {/* Room Code Copy Pill */}
-          <button
-            onClick={handleCopyCode}
-            className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-black px-2.5 py-1 text-xs font-mono text-zinc-200 hover:border-white/[0.18] transition-colors cursor-pointer"
-            title="Copiar código da sala"
-          >
-            <span>{roomId}</span>
-            {copied ? (
-              <Check className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <Copy className="h-3.5 w-3.5 text-zinc-500" />
+          {/* Room Name + Lock + Code Copy Pill */}
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="max-w-[160px] truncate text-xs font-semibold text-[var(--kave-text)]"
+              title={roomName}
+            >
+              {roomName}
+            </span>
+            {hasPassword && (
+              <span
+                title="Sala protegida por senha"
+                className="flex items-center text-[var(--kave-secondary)]"
+              >
+                <Lock className="h-3.5 w-3.5" />
+              </span>
             )}
-          </button>
+            <button
+              onClick={handleCopyCode}
+              className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-black px-2.5 py-1 text-xs font-mono text-zinc-200 hover:border-white/[0.18] transition-colors cursor-pointer shrink-0"
+              title="Copiar código da sala"
+            >
+              <span>{currentRoomId}</span>
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5 text-zinc-500" />
+              )}
+            </button>
+            {hostId && hostId === selfId && (
+              <button
+                type="button"
+                onClick={openEditRoomModal}
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--kave-border-subtle)] bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-[var(--kave-muted)] hover:border-[var(--kave-primary-border)] hover:text-[var(--kave-text)] transition-colors cursor-pointer shrink-0"
+                title="Editar nome, código ou senha da sala"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Editar</span>
+              </button>
+            )}
+          </div>
 
           {/* Clickable Voice Connected + WebRTC Stats Monitor */}
           <div className="relative hidden sm:block">
@@ -1745,6 +1949,204 @@ export function RoomView({
           </aside>
         )}
       </div>
+
+      {/* Password Prompt Overlay for Protected Rooms */}
+      {authPrompt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-[var(--kave-border)] bg-[var(--kave-surface)] p-6 shadow-2xl">
+            <div className="mb-4 flex flex-col items-center text-center">
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--kave-primary-border)] bg-[var(--kave-primary-soft)] text-[var(--kave-primary)]">
+                <Lock className="h-5 w-5" />
+              </div>
+              <h3 className="font-display text-base font-bold text-[var(--kave-text)]">
+                Sala Protegida
+              </h3>
+              <p className="mt-1 text-xs text-[var(--kave-muted)]">
+                {authPrompt.roomName ? (
+                  <>
+                    <span className="font-semibold text-[var(--kave-text)]">
+                      {authPrompt.roomName}
+                    </span>{' '}
+                    <span className="font-mono">({authPrompt.roomId})</span>
+                  </>
+                ) : (
+                  <span className="font-mono">{authPrompt.roomId}</span>
+                )}
+              </p>
+            </div>
+
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              <div>
+                <input
+                  type="password"
+                  autoFocus
+                  value={authPasswordInput}
+                  onChange={(e) => setAuthPasswordInput(e.target.value)}
+                  placeholder="Digite a senha da sala"
+                  maxLength={32}
+                  className={`w-full rounded-xl border bg-[var(--kave-bg)] px-3.5 py-2.5 text-sm text-[var(--kave-text)] placeholder:text-[var(--kave-muted)] focus:outline-none ${
+                    authPrompt.wrongPassword
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : 'border-[var(--kave-border-subtle)] focus:border-[var(--kave-primary)]'
+                  }`}
+                />
+                {authPrompt.wrongPassword && (
+                  <p className="mt-1.5 text-xs font-medium text-rose-400">
+                    Senha incorreta. Tente novamente.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onLeave}
+                  className="flex-1 rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-4 py-2.5 text-xs font-medium text-[var(--kave-muted)] hover:text-[var(--kave-text)] hover:border-[var(--kave-border)] transition-colors cursor-pointer"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="submit"
+                  disabled={!authPasswordInput.trim()}
+                  className="flex-1 rounded-xl bg-[var(--kave-primary)] px-4 py-2.5 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  Entrar
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Host Room Edit Modal */}
+      {showEditRoomModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setShowEditRoomModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-[var(--kave-border)] bg-[var(--kave-surface)] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-base font-bold text-[var(--kave-text)]">
+                  Editar Sala
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--kave-muted)]">
+                  Alterações são aplicadas em tempo real para todos na call.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEditRoomModal(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--kave-muted)] hover:bg-[var(--kave-surface-hover)] hover:text-[var(--kave-text)] transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveRoomEdit} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-[var(--kave-muted)]">
+                  Nome da Sala
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  placeholder="Nome da sala"
+                  maxLength={32}
+                  className="w-full rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-3.5 py-2.5 text-sm text-[var(--kave-text)] placeholder:text-[var(--kave-muted)] focus:border-[var(--kave-primary)] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-[var(--kave-muted)]">
+                  <span>Código da Sala</span>
+                  <span className="font-mono text-[10px] text-[var(--kave-secondary)]">
+                    Seu sufixo: -{userSuffix}
+                  </span>
+                </label>
+                <div className="flex items-center overflow-hidden rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] focus-within:border-[var(--kave-secondary)]">
+                  <input
+                    type="text"
+                    value={editCode}
+                    onChange={(e) => setEditCode(sanitizeRoomPrefix(e.target.value))}
+                    placeholder="EX: SQUAD"
+                    maxLength={11}
+                    required
+                    className="min-w-0 flex-1 bg-transparent px-3.5 py-2.5 text-sm font-mono uppercase text-[var(--kave-text)] focus:outline-none"
+                  />
+                  <span className="shrink-0 border-l border-[var(--kave-border-subtle)] bg-[var(--kave-surface)] px-3 py-2.5 text-sm font-mono font-semibold text-[var(--kave-primary)] select-none">
+                    -{userSuffix}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-[var(--kave-muted)]">
+                  <Lock className="h-3 w-3 text-[var(--kave-secondary)]" />
+                  Nova Senha {hasPassword ? '(deixe em branco para manter)' : '(opcional)'}
+                </label>
+                <input
+                  type="password"
+                  value={editPassword}
+                  disabled={editRemovePassword}
+                  onChange={(e) => setEditPassword(e.target.value)}
+                  placeholder={
+                    editRemovePassword
+                      ? 'A senha será removida'
+                      : hasPassword
+                      ? '••••••••'
+                      : 'Adicionar senha à sala'
+                  }
+                  maxLength={32}
+                  className="w-full rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-3.5 py-2.5 text-sm text-[var(--kave-text)] placeholder:text-[var(--kave-muted)] focus:border-[var(--kave-secondary)] focus:outline-none disabled:opacity-45"
+                />
+                {hasPassword && (
+                  <label className="mt-2 flex items-center gap-2 text-xs text-[var(--kave-muted)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editRemovePassword}
+                      onChange={(e) => {
+                        setEditRemovePassword(e.target.checked);
+                        if (e.target.checked) setEditPassword('');
+                      }}
+                      className="accent-[var(--kave-primary)] cursor-pointer"
+                    />
+                    Remover senha da sala
+                  </label>
+                )}
+              </div>
+
+              {editError && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300">
+                  {editError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowEditRoomModal(false)}
+                  className="rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-4 py-2 text-xs font-medium text-[var(--kave-muted)] hover:text-[var(--kave-text)] hover:border-[var(--kave-border)] transition-colors cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving || !editCode.trim()}
+                  className="rounded-xl bg-[var(--kave-primary)] px-5 py-2 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  {editSaving ? 'Salvando...' : 'Salvar'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

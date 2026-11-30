@@ -7,33 +7,52 @@ import {
   Copy,
   Hash,
   Headphones,
+  Lock,
   Mic,
   MicOff,
   Palette,
+  Pencil,
+  Pin,
   Plus,
   RotateCcw,
   Sparkles,
   Trash2,
   Tv,
+  Users,
   Volume2,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   DEFAULT_CUSTOM_THEME,
   KAVE_THEMES,
+  type Conversation,
   type CustomThemeColors,
+  type FriendRequest,
   type InputProfile,
+  type PublicUser,
   type RecentRoom,
   type ThemeId,
+  type UserProfile,
 } from '../types';
 import { createMicSession, type MicSession } from '../lib/audio';
 import { getAvatarStyle } from '../lib/sfx';
+import {
+  buildRoomCodeWithSuffix,
+  getOrCreateUserSuffix,
+  sanitizeRoomPrefix,
+  stripUserSuffix,
+} from '../lib/social';
 import { decodeThemeCode, encodeThemeCode } from '../lib/theme';
 import { KaveWordmark } from './KaveLogo';
+import { ChatPanel } from './ChatPanel';
+import { FriendsModal } from './FriendsModal';
 
 interface HomeViewProps {
+  userProfile: UserProfile;
   userName: string;
   onChangeUserName: (name: string) => void;
+  onChangeUserEmail: (email: string) => void;
   inputProfile: InputProfile;
   onChangeInputProfile: (profile: InputProfile) => void;
   selectedMicId: string;
@@ -50,7 +69,21 @@ interface HomeViewProps {
   onChangeCustomTheme: (colors: CustomThemeColors) => void;
   recentRooms: RecentRoom[];
   onRemoveRecentRoom: (id: string) => void;
-  onJoinRoom: (roomId: string, label?: string) => void;
+  onTogglePinRoom: (id: string) => void;
+  onEditRecentRoom: (oldId: string, newId: string, newLabel: string) => void;
+  onJoinRoom: (roomId: string, label?: string, password?: string) => void;
+  friends: PublicUser[];
+  friendRequests: FriendRequest[];
+  conversations: Conversation[];
+  activeConversationId: string | null;
+  onSelectConversation: (convId: string | null) => void;
+  onOpenDmWithFriend: (friend: PublicUser) => void;
+  onSearchUsers: (query: string) => Promise<PublicUser[]>;
+  onSendFriendRequest: (toUserId: string) => Promise<boolean>;
+  onRespondFriendRequest: (request: FriendRequest, accept: boolean) => void;
+  onCreateGroup: (name: string, memberIds: string[]) => void;
+  onSendDirectMessage: (conversationId: string, text: string) => void;
+  onCallInRoom: (conversation: Conversation) => void;
 }
 
 function generateRoomCode(): string {
@@ -63,8 +96,10 @@ function generateRoomCode(): string {
 }
 
 export function HomeView({
+  userProfile,
   userName,
   onChangeUserName,
+  onChangeUserEmail,
   inputProfile,
   onChangeInputProfile,
   selectedMicId,
@@ -81,10 +116,31 @@ export function HomeView({
   onChangeCustomTheme,
   recentRooms,
   onRemoveRecentRoom,
+  onTogglePinRoom,
+  onEditRecentRoom,
   onJoinRoom,
+  friends,
+  friendRequests,
+  conversations,
+  activeConversationId,
+  onSelectConversation,
+  onOpenDmWithFriend,
+  onSearchUsers,
+  onSendFriendRequest,
+  onRespondFriendRequest,
+  onCreateGroup,
+  onSendDirectMessage,
+  onCallInRoom,
 }: HomeViewProps) {
   const [roomCodeInput, setRoomCodeInput] = useState('');
   const [editingName, setEditingName] = useState(false);
+  const [showFriendsModal, setShowFriendsModal] = useState(false);
+  const [roomModal, setRoomModal] = useState<
+    null | { mode: 'create' } | { mode: 'edit'; originalId: string }
+  >(null);
+  const [modalRoomName, setModalRoomName] = useState('');
+  const [modalRoomCode, setModalRoomCode] = useState('');
+  const [modalRoomPassword, setModalRoomPassword] = useState('');
   const [showThemeMenu, setShowThemeMenu] = useState(false);
   const [themeCodeInput, setThemeCodeInput] = useState('');
   const [themeCopied, setThemeCopied] = useState(false);
@@ -176,9 +232,35 @@ export function HomeView({
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [showThemeMenu]);
 
-  const handleCreateInstant = () => {
-    const code = generateRoomCode();
-    onJoinRoom(code, `Sala #${code}`);
+  const [userSuffix] = useState<string>(() => getOrCreateUserSuffix());
+
+  const openCreateRoomModal = () => {
+    setModalRoomName('');
+    setModalRoomCode('SQUAD');
+    setModalRoomPassword('');
+    setRoomModal({ mode: 'create' });
+  };
+
+  const openEditRoomModal = (room: RecentRoom) => {
+    setModalRoomName(room.label);
+    setModalRoomCode(stripUserSuffix(room.id, userSuffix));
+    setModalRoomPassword('');
+    setRoomModal({ mode: 'edit', originalId: room.id });
+  };
+
+  const handleRoomModalSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!roomModal) return;
+    const cleanCode = buildRoomCodeWithSuffix(modalRoomCode, userSuffix);
+    if (!cleanCode) return;
+    const cleanName = modalRoomName.trim() || `Sala #${cleanCode}`;
+
+    if (roomModal.mode === 'create') {
+      onJoinRoom(cleanCode, cleanName, modalRoomPassword.trim() || undefined);
+    } else {
+      onEditRecentRoom(roomModal.originalId, cleanCode, cleanName);
+    }
+    setRoomModal(null);
   };
 
   const handleJoinByCode = (e: React.FormEvent) => {
@@ -187,6 +269,10 @@ export function HomeView({
     if (!clean) return;
     onJoinRoom(clean, `Sala #${clean}`);
   };
+
+  const activeConversation = activeConversationId
+    ? conversations.find((c) => c.id === activeConversationId) || null
+    : null;
 
   const avatarClass = getAvatarStyle(userName || 'kave');
   const activeThemeLabel =
@@ -233,7 +319,7 @@ export function HomeView({
         {/* New Room CTA */}
         <div className="p-3">
           <button
-            onClick={handleCreateInstant}
+            onClick={openCreateRoomModal}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--kave-primary-soft)] px-3 py-2.5 text-xs font-semibold text-[var(--kave-text)] border border-[var(--kave-primary-border)] hover:bg-[var(--kave-primary)] hover:text-[var(--kave-primary-fg)] transition-colors cursor-pointer"
           >
             <Plus className="h-4 w-4" />
@@ -275,17 +361,184 @@ export function HomeView({
                       <div className="text-[11px] text-[var(--kave-muted)] font-mono">{room.id}</div>
                     </div>
                   </button>
-                  <button
-                    onClick={() => onRemoveRecentRoom(room.id)}
-                    title="Remover sala"
-                    className="opacity-0 group-hover:opacity-100 p-1.5 text-[var(--kave-muted)] hover:text-rose-400 transition-opacity cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePinRoom(room.id);
+                      }}
+                      title={room.pinned ? 'Desafixar sala' : 'Fixar sala no topo'}
+                      className={`p-1.5 transition-opacity cursor-pointer ${
+                        room.pinned
+                          ? 'opacity-100 text-[var(--kave-primary)]'
+                          : 'opacity-0 group-hover:opacity-100 text-[var(--kave-muted)] hover:text-[var(--kave-primary)]'
+                      }`}
+                    >
+                      <Pin className={`h-3.5 w-3.5 ${room.pinned ? 'fill-current' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEditRoomModal(room);
+                      }}
+                      title="Editar sala"
+                      className="opacity-0 group-hover:opacity-100 p-1.5 text-[var(--kave-muted)] hover:text-[var(--kave-secondary)] transition-opacity cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveRecentRoom(room.id);
+                      }}
+                      title="Remover sala"
+                      className="opacity-0 group-hover:opacity-100 p-1.5 text-[var(--kave-muted)] hover:text-rose-400 transition-opacity cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           )}
+
+          {/* Mensagens & Amigos */}
+          <div className="mt-5 pt-3 border-t border-[var(--kave-border-subtle)]">
+            <div className="flex items-center justify-between px-2 pb-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--kave-muted)]">
+                Mensagens &amp; Amigos
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowFriendsModal(true)}
+                title="Adicionar amigo ou criar grupo"
+                className="relative flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--kave-border-subtle)] bg-white/[0.04] text-[var(--kave-muted)] hover:text-[var(--kave-text)] hover:border-[var(--kave-primary-border)] transition-colors cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {friendRequests.length > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[9px] font-bold text-[var(--kave-primary-fg)]">
+                    {friendRequests.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {conversations.length === 0 && friends.length === 0 ? (
+              <p className="px-2 py-2 text-xs text-[var(--kave-muted)]">
+                Adicione amigos pelo botão + acima.
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {conversations.map((conv) => {
+                  const isActive = conv.id === activeConversationId;
+                  const otherMember =
+                    conv.type === 'dm'
+                      ? conv.members.find((m) => m.id !== userProfile.id) || conv.members[0]
+                      : null;
+                  const isOnline = Boolean(otherMember?.online);
+                  const convAvatarClass = getAvatarStyle(conv.name || 'kave');
+
+                  return (
+                    <button
+                      key={conv.id}
+                      type="button"
+                      onClick={() => onSelectConversation(conv.id)}
+                      className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer border ${
+                        isActive
+                          ? 'bg-[var(--kave-primary-soft)] border-[var(--kave-primary-border)]'
+                          : 'border-transparent hover:bg-[var(--kave-surface-hover)]'
+                      }`}
+                    >
+                      {conv.type === 'group' ? (
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--kave-secondary-border)] bg-[var(--kave-secondary-soft)] text-[var(--kave-secondary)]">
+                          <Users className="h-3.5 w-3.5" />
+                        </span>
+                      ) : (
+                        <span
+                          className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold uppercase ${convAvatarClass}`}
+                        >
+                          {(conv.name || 'K')[0]}
+                          <span
+                            className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--kave-sidebar)]"
+                            style={{
+                              backgroundColor: isOnline
+                                ? 'var(--kave-online)'
+                                : 'var(--kave-muted)',
+                              opacity: isOnline ? 1 : 0.4,
+                            }}
+                          />
+                        </span>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium text-[var(--kave-text)]">
+                          {conv.name}
+                        </div>
+                        <div className="truncate text-[10px] text-[var(--kave-muted)]">
+                          {conv.messages.length > 0
+                            ? conv.messages[conv.messages.length - 1].text
+                            : conv.type === 'group'
+                            ? `${conv.members.length} membros`
+                            : isOnline
+                            ? 'Online'
+                            : 'Offline'}
+                        </div>
+                      </div>
+                      {conv.unread > 0 && (
+                        <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[var(--kave-primary)] px-1.5 text-[10px] font-bold text-[var(--kave-primary-fg)]">
+                          {conv.unread > 99 ? '99+' : conv.unread}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+
+                {friends
+                  .filter(
+                    (f) =>
+                      !conversations.some(
+                        (c) => c.type === 'dm' && c.members.some((m) => m.id === f.id)
+                      )
+                  )
+                  .map((friend) => {
+                    const friendAvatarClass = getAvatarStyle(friend.name || 'kave');
+                    return (
+                      <button
+                        key={friend.id}
+                        type="button"
+                        onClick={() => onOpenDmWithFriend(friend)}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left border border-transparent hover:bg-[var(--kave-surface-hover)] transition-colors cursor-pointer"
+                      >
+                        <span
+                          className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold uppercase ${friendAvatarClass}`}
+                        >
+                          {(friend.name || 'K')[0]}
+                          <span
+                            className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--kave-sidebar)]"
+                            style={{
+                              backgroundColor: friend.online
+                                ? 'var(--kave-online)'
+                                : 'var(--kave-muted)',
+                              opacity: friend.online ? 1 : 0.4,
+                            }}
+                          />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium text-[var(--kave-text)]">
+                            {friend.name}
+                          </div>
+                          <div className="text-[10px] text-[var(--kave-muted)]">
+                            {friend.online ? 'Online' : 'Offline'}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Bottom User Bar */}
@@ -547,7 +800,17 @@ export function HomeView({
           </div>
         </header>
 
-        {/* Center Content */}
+        {/* Center Content or Active Chat */}
+        {activeConversation ? (
+          <ChatPanel
+            conversation={activeConversation}
+            currentUserId={userProfile.id}
+            onSendMessage={onSendDirectMessage}
+            onCallInRoom={onCallInRoom}
+            onJoinRoomCode={(code) => onJoinRoom(code, `Sala #${code}`)}
+            onBackToLobby={() => onSelectConversation(null)}
+          />
+        ) : (
         <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center gap-5 px-8 py-8">
           {/* Lobby Action Card */}
           <section className="rounded-2xl border border-[var(--kave-border)] bg-[var(--kave-surface)] p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
@@ -562,7 +825,7 @@ export function HomeView({
 
             <div className="flex flex-col gap-3 sm:flex-row">
               <button
-                onClick={handleCreateInstant}
+                onClick={openCreateRoomModal}
                 className="flex items-center justify-center gap-2 rounded-xl bg-[var(--kave-primary)] px-5 py-3 text-sm font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer shrink-0"
                 style={{ boxShadow: fpsMode ? 'none' : 'var(--kave-primary-glow)' }}
               >
@@ -702,7 +965,129 @@ export function HomeView({
             </div>
           </section>
         </div>
+        )}
       </main>
+
+      <FriendsModal
+        isOpen={showFriendsModal}
+        onClose={() => setShowFriendsModal(false)}
+        currentUser={userProfile}
+        onChangeEmail={onChangeUserEmail}
+        friends={friends}
+        friendRequests={friendRequests}
+        onSearchUsers={onSearchUsers}
+        onSendFriendRequest={onSendFriendRequest}
+        onRespondFriendRequest={onRespondFriendRequest}
+        onCreateGroup={onCreateGroup}
+        initialTab={friendRequests.length > 0 ? 'requests' : 'search'}
+      />
+
+      {/* Room Create / Edit Modal */}
+      {roomModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => setRoomModal(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-[var(--kave-border)] bg-[var(--kave-surface)] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-5 flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-base font-bold text-[var(--kave-text)]">
+                  {roomModal.mode === 'create' ? 'Criar Nova Sala' : 'Editar Sala'}
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--kave-muted)]">
+                  {roomModal.mode === 'create'
+                    ? 'Personalize o nome, código e adicione uma senha se quiser.'
+                    : 'Atualize o nome ou código salvo na sua lista.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRoomModal(null)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--kave-muted)] hover:bg-[var(--kave-surface-hover)] hover:text-[var(--kave-text)] transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRoomModalSubmit} className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-[var(--kave-muted)]">
+                  Nome da Sala
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={modalRoomName}
+                  onChange={(e) => setModalRoomName(e.target.value)}
+                  placeholder="Ex: Squad, Noite de Filme..."
+                  maxLength={32}
+                  className="w-full rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-3.5 py-2.5 text-sm text-[var(--kave-text)] placeholder:text-[var(--kave-muted)] focus:border-[var(--kave-primary)] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-[var(--kave-muted)]">
+                  <span>Código da Sala</span>
+                  <span className="font-mono text-[10px] text-[var(--kave-secondary)]">
+                    Seu sufixo: -{userSuffix}
+                  </span>
+                </label>
+                <div className="flex items-center overflow-hidden rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] focus-within:border-[var(--kave-secondary)]">
+                  <input
+                    type="text"
+                    value={modalRoomCode}
+                    onChange={(e) => setModalRoomCode(sanitizeRoomPrefix(e.target.value))}
+                    placeholder="EX: SQUAD"
+                    maxLength={11}
+                    required
+                    className="min-w-0 flex-1 bg-transparent px-3.5 py-2.5 text-sm font-mono uppercase text-[var(--kave-text)] placeholder:font-sans placeholder:normal-case placeholder:text-[var(--kave-muted)] focus:outline-none"
+                  />
+                  <span className="shrink-0 border-l border-[var(--kave-border-subtle)] bg-[var(--kave-surface)] px-3 py-2.5 text-sm font-mono font-semibold text-[var(--kave-primary)] select-none">
+                    -{userSuffix}
+                  </span>
+                </div>
+              </div>
+
+              {roomModal.mode === 'create' && (
+                <div>
+                  <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-[var(--kave-muted)]">
+                    <Lock className="h-3 w-3 text-[var(--kave-secondary)]" />
+                    Senha (opcional)
+                  </label>
+                  <input
+                    type="password"
+                    value={modalRoomPassword}
+                    onChange={(e) => setModalRoomPassword(e.target.value)}
+                    placeholder="Deixe em branco para sala aberta"
+                    maxLength={32}
+                    className="w-full rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-3.5 py-2.5 text-sm text-[var(--kave-text)] placeholder:text-[var(--kave-muted)] focus:border-[var(--kave-secondary)] focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRoomModal(null)}
+                  className="rounded-xl border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-4 py-2 text-xs font-medium text-[var(--kave-muted)] hover:text-[var(--kave-text)] hover:border-[var(--kave-border)] transition-colors cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={!modalRoomCode.trim()}
+                  className="rounded-xl bg-[var(--kave-primary)] px-5 py-2 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  {roomModal.mode === 'create' ? 'Criar e Entrar' : 'Salvar Alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
