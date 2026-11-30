@@ -69,9 +69,50 @@ export interface RecentRoom {
   id: string;
   label: string;
   lastJoined: number;
+  pinned?: boolean;
 }
 
 export interface StreamSettings {
   resolution: '720p' | '1080p';
   fps: 30 | 60;
+}
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  email: string;
+  avatarUrl?: string;
+}
+
+export interface PublicUser {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+  online: boolean;
+  lastSeen?: number;
+}
+
+export interface FriendRequest {
+  id: string;
+  from: PublicUser;
+  timestamp: number;
+}
+
+export interface DirectMessage {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface Conversation {
+  id: string;
+  type: 'dm' | 'group';
+  name: string;
+  members: PublicUser[];
+  messages: DirectMessage[];
+  unread: number;
+  lastMessageAt: number;
 }
