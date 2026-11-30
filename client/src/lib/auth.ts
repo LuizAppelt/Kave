@@ -1,0 +1,117 @@
+import { SERVER_URL } from './social';
+
+export interface AuthUser {
+  id: string;
+  google_sub: string;
+  email: string;
+  name: string;
+  avatar_url: string | null;
+  onboarding_completed: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+const SESSION_TOKEN_KEY = 'kave_session_token';
+
+export function getStoredSessionToken(): string | null {
+  try {
+    return localStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSessionToken(token: string | null): void {
+  try {
+    if (token) localStorage.setItem(SESSION_TOKEN_KEY, token);
+    else localStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function buildAuthHeaders(): Record<string, string> {
+  const token = getStoredSessionToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export async function fetchAuthMe(): Promise<{
+  user: AuthUser | null;
+  googleClientId: string | null;
+}> {
+  try {
+    const res = await fetch(`${SERVER_URL}/auth/me`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    const envClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim() || null;
+    const googleClientId = data?.googleClientId || envClientId;
+
+    if (!res.ok || !data?.user) {
+      if (res.status === 401) {
+        setStoredSessionToken(null);
+      }
+      return { user: null, googleClientId };
+    }
+
+    return { user: data.user as AuthUser, googleClientId };
+  } catch {
+    const envClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim() || null;
+    return { user: null, googleClientId: envClientId };
+  }
+}
+
+export async function loginWithGoogleCredential(credential: string): Promise<{
+  ok: boolean;
+  user?: AuthUser;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${SERVER_URL}/auth/google`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.user) {
+      return {
+        ok: false,
+        error: data?.error || 'Não foi possível entrar com o Google.',
+      };
+    }
+    if (data.token) {
+      setStoredSessionToken(data.token);
+    }
+    return { ok: true, user: data.user as AuthUser };
+  } catch {
+    return { ok: false, error: 'Erro de conexão com o servidor.' };
+  }
+}
+
+export async function completeOnboardingOnServer(): Promise<void> {
+  try {
+    await fetch(`${SERVER_URL}/auth/onboarding`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
+  } catch {
+    // non-fatal; localStorage fallback also persists
+  }
+}
+
+export async function logoutFromServer(): Promise<void> {
+  setStoredSessionToken(null);
+  try {
+    await fetch(`${SERVER_URL}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
+  } catch {
+    // ignore network errors on logout
+  }
+}

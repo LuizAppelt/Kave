@@ -1,4 +1,4 @@
-import type { Conversation, FriendRequest, PublicUser } from '../types';
+import type { Conversation, FixedServer, FriendRequest, PublicUser } from '../types';
 
 export const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
 
@@ -8,6 +8,7 @@ const KEY_EMAIL = 'kave_email';
 const KEY_FRIENDS = 'kave_friends';
 const KEY_FRIEND_REQUESTS = 'kave_friend_requests';
 const KEY_CONVERSATIONS = 'kave_conversations';
+const KEY_SERVERS = 'kave_servers';
 
 export const MAX_MESSAGES_PER_CONVERSATION = 200;
 
@@ -132,4 +133,51 @@ export function saveConversations(conversations: Conversation[]): void {
   } catch {
     // ignore quota errors
   }
+}
+
+export function loadServers(userId?: string): FixedServer[] {
+  if (!userId) return [];
+  try {
+    const raw = localStorage.getItem(`${KEY_SERVERS}_${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveServers(servers: FixedServer[], userId?: string): void {
+  if (!userId) return;
+  try {
+    localStorage.setItem(`${KEY_SERVERS}_${userId}`, JSON.stringify(servers));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function buildInviteLink(inviteCode: string): string {
+  const clean = inviteCode.trim().toUpperCase();
+  if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
+    return `${window.location.origin}/?invite=${clean}`;
+  }
+  return `kave://invite/${clean}`;
+}
+
+export function extractInviteCode(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  try {
+    if (trimmed.includes('://') || trimmed.includes('invite=')) {
+      const url = new URL(trimmed.startsWith('http') ? trimmed : `https://kave.local/${trimmed.replace(/^\?/, '?')}`);
+      const q = url.searchParams.get('invite');
+      if (q) return q.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const segments = url.pathname.split('/').filter(Boolean);
+      const last = segments[segments.length - 1] || '';
+      if (last) return last.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    }
+  } catch {
+    // fallback below
+  }
+  return trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
 }

@@ -9,9 +9,9 @@ export interface CustomThemeColors {
 }
 
 export const DEFAULT_CUSTOM_THEME: CustomThemeColors = {
-  primary: '#FF0055',
-  secondary: '#00E5FF',
-  tertiary: '#9D4EDD',
+  primary: '#6366F1',
+  secondary: '#10B981',
+  tertiary: '#F59E0B',
 };
 
 export interface ThemeMeta {
@@ -24,33 +24,34 @@ export interface ThemeMeta {
 export const KAVE_THEMES: ThemeMeta[] = [
   {
     id: 'cyber-nocturne',
-    name: 'Cyber Nocturne',
-    tagline: 'AMOLED + #FF0055 + Ciano',
-    swatches: ['#000000', '#FF0055', '#00E5FF'],
+    name: 'Graphite Indigo',
+    tagline: 'Grafite + Índigo Suave',
+    swatches: ['#1F2025', '#6366F1', '#10B981'],
   },
   {
     id: 'obsidian',
-    name: 'Obsidian',
-    tagline: 'AMOLED + Âmbar + Índigo',
-    swatches: ['#000000', '#F59E0B', '#6366F1'],
+    name: 'Obsidian Amber',
+    tagline: 'Grafite + Âmbar',
+    swatches: ['#1C1E22', '#F59E0B', '#10B981'],
   },
   {
     id: 'ember',
-    name: 'Ember Cinema',
-    tagline: 'Obsidiana Quente + Brasa',
-    swatches: ['#080706', '#FF6B35', '#EAB308'],
+    name: 'Ember',
+    tagline: 'Grafite Quente + Laranja',
+    swatches: ['#211E1C', '#EA580C', '#10B981'],
   },
   {
     id: 'echo',
-    name: 'Echo Studio',
-    tagline: 'OLED + Lima Ácido + Ciano',
-    swatches: ['#000000', '#A3E635', '#22D3EE'],
+    name: 'Emerald',
+    tagline: 'Grafite + Esmeralda',
+    swatches: ['#1D2125', '#10B981', '#6366F1'],
   },
 ];
 
 export interface Participant {
   id: string;
   name: string;
+  avatarUrl?: string;
   muted: boolean;
   deafened: boolean;
   speaking: boolean;
@@ -61,6 +62,8 @@ export interface ChatMessage {
   id: string;
   senderId: string;
   senderName: string;
+  avatarUrl?: string;
+  imageUrl?: string;
   text: string;
   timestamp: number;
 }
@@ -103,6 +106,7 @@ export interface DirectMessage {
   conversationId: string;
   senderId: string;
   senderName: string;
+  imageUrl?: string;
   text: string;
   timestamp: number;
 }
@@ -115,4 +119,18 @@ export interface Conversation {
   messages: DirectMessage[];
   unread: number;
   lastMessageAt: number;
+}
+
+export interface FixedServer {
+  id: string;
+  inviteCode: string;
+  name: string;
+  hasPassword: boolean;
+  ownerId: string;
+  voiceRoomId: string;
+  voiceChannelName: string;
+  textChannelName: string;
+  createdAt: number;
+  voiceCount?: number;
+  members?: PublicUser[];
 }

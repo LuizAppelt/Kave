@@ -1,21 +1,335 @@
 import express from 'express';
 import http from 'http';
 import cors from 'cors';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
+import { createRemoteJWKSet, jwtVerify, SignJWT } from 'jose';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DATA_DIR = path.join(__dirname, 'data');
+const SERVERS_FILE = path.join(DATA_DIR, 'servers.json');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const PENDING_QUEUES_FILE = path.join(DATA_DIR, 'pending_queues.json');
+
+// Lightweight .env loader (no extra dependency)
+const envPath = path.join(__dirname, '.env');
+if (fs.existsSync(envPath)) {
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (!process.env[key]) {
+      process.env[key] = val;
+    }
+  }
+}
+
+const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
+if (!GOOGLE_CLIENT_ID) {
+  console.warn(
+    '[kave-auth] AVISO: GOOGLE_CLIENT_ID não configurado no .env. O login com Google ficará indisponível até ser definido.'
+  );
+}
+
+const RAW_JWT_SECRET = (process.env.JWT_SECRET || '').trim();
+if (!RAW_JWT_SECRET) {
+  console.warn(
+    '[kave-auth] AVISO: JWT_SECRET não configurado no .env. Usando chave temporária de desenvolvimento.'
+  );
+}
+const SESSION_SECRET = new TextEncoder().encode(
+  RAW_JWT_SECRET || crypto.createHash('sha256').update(`kave-dev-${__dirname}`).digest('hex')
+);
+const SESSION_COOKIE_NAME = 'kave_session';
+const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
+const GOOGLE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/oauth2/v3/certs')
+);
 
 const app = express();
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+  })
+);
+app.use(express.json());
+
+// ============================================================================
+// Persistent Auth Users Store (server/data/users.json)
+// ============================================================================
+
+const usersById = new Map();
+const usersByGoogleSub = new Map();
+
+function loadUsersFromDisk() {
+  try {
+    if (!fs.existsSync(USERS_FILE)) return;
+    const raw = fs.readFileSync(USERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    for (const u of parsed) {
+      if (!u?.id || !u?.google_sub) continue;
+      usersById.set(u.id, u);
+      usersByGoogleSub.set(u.google_sub, u);
+      if (!usersDirectory.has(u.id)) {
+        usersDirectory.set(u.id, {
+          id: u.id,
+          name: (u.name || 'Usuário').slice(0, 24),
+          email: (u.email || '').toLowerCase(),
+          avatarUrl: u.avatar_url || '',
+          sockets: new Set(),
+          lastSeen: u.updated_at || u.created_at || Date.now(),
+        });
+      }
+    }
+  } catch (err) {
+    console.error('[kave-auth] Failed to load users.json:', err.message);
+  }
+}
+
+function saveUsersToDisk() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const serialized = Array.from(usersById.values());
+    fs.writeFileSync(USERS_FILE, JSON.stringify(serialized, null, 2), 'utf8');
+  } catch (err) {
+    console.error('[kave-auth] Failed to save users.json:', err.message);
+  }
+}
+
+loadUsersFromDisk();
+
+function toPublicAuthUser(user) {
+  return {
+    id: user.id,
+    google_sub: user.google_sub,
+    email: user.email,
+    name: user.name,
+    avatar_url: user.avatar_url || null,
+    onboarding_completed: Boolean(user.onboarding_completed),
+    created_at: user.created_at,
+    updated_at: user.updated_at,
+  };
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function extractSessionToken(req) {
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return cookies[SESSION_COOKIE_NAME];
+  }
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+async function getAuthenticatedUser(req) {
+  const token = extractSessionToken(req);
+  if (!token) return null;
+  try {
+    const { payload } = await jwtVerify(token, SESSION_SECRET, {
+      algorithms: ['HS256'],
+    });
+    const uid = typeof payload.sub === 'string' ? payload.sub : '';
+    if (!uid) return null;
+    return usersById.get(uid) || null;
+  } catch {
+    return null;
+  }
+}
+
+function setSessionCookie(res, token) {
+  const isProd = process.env.NODE_ENV === 'production';
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isProd,
+    path: '/',
+    maxAge: SESSION_MAX_AGE_SEC * 1000,
+  });
+}
+
+// POST /auth/google — Verify Google id_token via JWKS, upsert user by google_sub, issue 30d JWT cookie
+app.post('/auth/google', async (req, res) => {
+  if (!GOOGLE_CLIENT_ID) {
+    return res.status(503).json({
+      error: 'GOOGLE_CLIENT_ID não configurado no servidor (.env).',
+    });
+  }
+
+  const credential = typeof req.body?.credential === 'string' ? req.body.credential.trim() : '';
+  if (!credential) {
+    return res.status(400).json({ error: 'Token credential do Google ausente.' });
+  }
+
+  try {
+    const { payload } = await jwtVerify(credential, GOOGLE_JWKS, {
+      issuer: ['accounts.google.com', 'https://accounts.google.com'],
+      audience: GOOGLE_CLIENT_ID,
+    });
+
+    const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const name =
+      typeof payload.name === 'string' && payload.name.trim()
+        ? payload.name.trim().slice(0, 24)
+        : email.split('@')[0]?.slice(0, 24) || 'Usuário';
+    const picture = typeof payload.picture === 'string' ? payload.picture.trim() : null;
+
+    if (!sub || !email) {
+      return res.status(401).json({ error: 'Token do Google inválido (sub/email ausente).' });
+    }
+
+    const now = Date.now();
+    let user = usersByGoogleSub.get(sub);
+    if (!user) {
+      user = {
+        id: crypto.randomUUID(),
+        google_sub: sub,
+        email,
+        name,
+        avatar_url: picture,
+        onboarding_completed: false,
+        created_at: now,
+        updated_at: now,
+      };
+      usersById.set(user.id, user);
+      usersByGoogleSub.set(sub, user);
+    } else {
+      user.email = email;
+      user.name = name || user.name;
+      if (picture) user.avatar_url = picture;
+      user.updated_at = now;
+    }
+
+    saveUsersToDisk();
+
+    if (!usersDirectory.has(user.id)) {
+      usersDirectory.set(user.id, {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        avatarUrl: user.avatar_url || '',
+        sockets: new Set(),
+        lastSeen: now,
+      });
+    } else {
+      const dirUser = usersDirectory.get(user.id);
+      dirUser.name = user.name;
+      dirUser.email = user.email;
+      if (user.avatar_url) dirUser.avatarUrl = user.avatar_url;
+    }
+
+    const sessionToken = await new SignJWT({
+      sub: user.id,
+      google_sub: user.google_sub,
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setExpirationTime('30d')
+      .sign(SESSION_SECRET);
+
+    setSessionCookie(res, sessionToken);
+
+    return res.json({
+      user: toPublicAuthUser(user),
+      token: sessionToken,
+    });
+  } catch (err) {
+    console.error('[kave-auth] Google token verification failed:', err?.message || err);
+    return res.status(401).json({ error: 'Falha na verificação da conta Google.' });
+  }
+});
+
+// GET /auth/me — Restore session from HttpOnly cookie or Bearer token
+app.get('/auth/me', async (req, res) => {
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({
+      error: 'Não autenticado.',
+      googleClientId: GOOGLE_CLIENT_ID || null,
+    });
+  }
+  return res.json({
+    user: toPublicAuthUser(user),
+    googleClientId: GOOGLE_CLIENT_ID || null,
+  });
+});
+
+// POST /auth/logout — Clear session cookie
+app.post('/auth/logout', (_req, res) => {
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+  });
+  return res.json({ ok: true });
+});
+
+// PATCH /auth/onboarding — Mark first-access tutorial as completed
+app.patch('/auth/onboarding', async (req, res) => {
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Não autenticado.' });
+  }
+  user.onboarding_completed = true;
+  user.updated_at = Date.now();
+  saveUsersToDisk();
+  return res.json({ ok: true, user: toPublicAuthUser(user) });
+});
 
 app.get('/health', (_req, res) => {
   let usersOnline = 0;
   for (const u of usersDirectory.values()) {
     if (u.sockets.size > 0) usersOnline++;
   }
-  res.json({ ok: true, rooms: rooms.size, usersOnline });
+  res.json({
+    ok: true,
+    rooms: rooms.size,
+    servers: fixedServers.size,
+    usersOnline,
+  });
 });
 
 const server = http.createServer(app);
 const io = new Server(server, {
+  maxHttpBufferSize: 5e6,
   cors: {
     origin: '*',
     methods: ['GET', 'POST'],
@@ -43,6 +357,245 @@ const usersDirectory = new Map();
 const pendingQueues = new Map();
 const MAX_PENDING_QUEUE = 60;
 
+function loadPendingQueuesFromDisk() {
+  try {
+    if (!fs.existsSync(PENDING_QUEUES_FILE)) return;
+    const raw = fs.readFileSync(PENDING_QUEUES_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [uid, items] of Object.entries(parsed)) {
+      if (uid && Array.isArray(items) && items.length > 0) {
+        pendingQueues.set(uid, items.slice(-MAX_PENDING_QUEUE));
+      }
+    }
+  } catch (err) {
+    console.error('[kave] Failed to load pending_queues.json:', err.message);
+  }
+}
+
+function savePendingQueuesToDisk() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const obj = {};
+    for (const [uid, items] of pendingQueues.entries()) {
+      if (Array.isArray(items) && items.length > 0) {
+        obj[uid] = items;
+      }
+    }
+    fs.writeFileSync(PENDING_QUEUES_FILE, JSON.stringify(obj), 'utf8');
+  } catch (err) {
+    console.error('[kave] Failed to save pending_queues.json:', err.message);
+  }
+}
+
+loadPendingQueuesFromDisk();
+
+/**
+ * Fixed Servers (persistent metadata on disk, ephemeral messages cleared when voice empties)
+ * fixedServers: Map<serverId, FixedServerRecord>
+ * inviteIndex: Map<inviteCode, serverId>
+ * voiceRoomToServerId: Map<voiceRoomId, serverId>
+ */
+const fixedServers = new Map();
+const inviteIndex = new Map();
+const voiceRoomToServerId = new Map();
+const MAX_SERVER_MESSAGES = 200;
+
+function generateUniqueInviteCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 30; attempt++) {
+    let code = '';
+    for (let i = 0; i < 8; i++) {
+      code += chars[crypto.randomInt(0, chars.length)];
+    }
+    if (!inviteIndex.has(code)) return code;
+  }
+  return crypto.randomBytes(4).toString('hex').toUpperCase();
+}
+
+function toPublicServer(srv) {
+  return {
+    id: srv.id,
+    inviteCode: srv.inviteCode,
+    name: srv.name,
+    hasPassword: Boolean(srv.password),
+    ownerId: srv.ownerId,
+    voiceRoomId: srv.voiceRoomId,
+    voiceChannelName: srv.voiceChannelName,
+    textChannelName: srv.textChannelName,
+    createdAt: srv.createdAt,
+    voiceCount: srv.voiceParticipants.size,
+  };
+}
+
+function getServerMembersList(srv) {
+  const list = [];
+  for (const uid of srv.memberUserIds) {
+    const liveUser = usersDirectory.get(uid);
+    const authRecord = usersById.get(uid);
+    const saved = srv.members?.get(uid);
+    const online = Boolean(liveUser && liveUser.sockets.size > 0);
+    list.push({
+      id: uid,
+      name: (liveUser?.name || authRecord?.name || saved?.name || 'Membro').slice(0, 24),
+      avatarUrl: liveUser?.avatarUrl || authRecord?.avatar_url || '',
+      online,
+      lastSeen: liveUser?.lastSeen || saved?.lastSeen || srv.createdAt,
+    });
+  }
+  list.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    if (a.id === srv.ownerId) return -1;
+    if (b.id === srv.ownerId) return 1;
+    return a.name.localeCompare(b.name);
+  });
+  return list;
+}
+
+function upsertServerMember(srv, uid, fallbackName = '') {
+  if (!uid) return false;
+  const liveUser = usersDirectory.get(uid);
+  const name = (liveUser?.name || fallbackName || 'Membro').trim().slice(0, 24) || 'Membro';
+  const lastSeen = liveUser?.lastSeen || Date.now();
+  const prev = srv.members.get(uid);
+  const hadId = srv.memberUserIds.has(uid);
+  srv.memberUserIds.add(uid);
+  srv.members.set(uid, { id: uid, name, lastSeen });
+  return !hadId || !prev || prev.name !== name;
+}
+
+function broadcastServerMembers(srv) {
+  io.to(`server:${srv.id}`).emit('server:members-updated', {
+    serverId: srv.id,
+    members: getServerMembersList(srv),
+  });
+}
+
+function broadcastPresenceForUserServers(userId, updatedName) {
+  if (!userId) return;
+  let dirty = false;
+  for (const srv of fixedServers.values()) {
+    if (srv.memberUserIds.has(userId)) {
+      if (updatedName) {
+        const changed = upsertServerMember(srv, userId, updatedName);
+        if (changed) dirty = true;
+      }
+      broadcastServerMembers(srv);
+    }
+  }
+  if (dirty) saveServersToDisk();
+}
+
+function saveServersToDisk() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const serializable = Array.from(fixedServers.values()).map((srv) => ({
+      id: srv.id,
+      inviteCode: srv.inviteCode,
+      name: srv.name,
+      password: srv.password,
+      ownerId: srv.ownerId,
+      voiceRoomId: srv.voiceRoomId,
+      voiceChannelName: srv.voiceChannelName,
+      textChannelName: srv.textChannelName,
+      createdAt: srv.createdAt,
+      memberUserIds: Array.from(srv.memberUserIds),
+      members: Array.from(srv.members.values()),
+    }));
+    fs.writeFileSync(SERVERS_FILE, JSON.stringify(serializable, null, 2), 'utf8');
+  } catch (err) {
+    console.error('[kave] Failed to persist servers.json:', err);
+  }
+}
+
+function loadServersFromDisk() {
+  try {
+    if (!fs.existsSync(SERVERS_FILE)) return;
+    const raw = fs.readFileSync(SERVERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+
+    for (const item of parsed) {
+      if (!item?.id || !item?.inviteCode) continue;
+      const voiceRoomId = String(
+        item.voiceRoomId || `SRV_${String(item.id).replace(/[^A-Za-z0-9_-]/g, '')}`
+      ).toUpperCase();
+      const memberMap = new Map();
+      if (Array.isArray(item.members)) {
+        for (const m of item.members) {
+          if (m?.id) {
+            memberMap.set(String(m.id), {
+              id: String(m.id),
+              name: String(m.name || 'Membro').slice(0, 24),
+              lastSeen: Number(m.lastSeen) || Date.now(),
+            });
+          }
+        }
+      }
+      const memberIds = new Set(Array.isArray(item.memberUserIds) ? item.memberUserIds : []);
+      if (item.ownerId) memberIds.add(String(item.ownerId));
+      for (const mid of memberIds) {
+        if (!memberMap.has(mid)) {
+          memberMap.set(mid, { id: mid, name: 'Membro', lastSeen: Number(item.createdAt) || Date.now() });
+        }
+      }
+
+      const srv = {
+        id: String(item.id),
+        inviteCode: String(item.inviteCode).toUpperCase(),
+        name: String(item.name || 'Servidor').slice(0, 32),
+        password: String(item.password || '').slice(0, 32),
+        ownerId: String(item.ownerId || ''),
+        voiceRoomId,
+        voiceChannelName: String(item.voiceChannelName || 'Voz Geral').slice(0, 32),
+        textChannelName: String(item.textChannelName || 'chat-geral').slice(0, 32),
+        createdAt: Number(item.createdAt) || Date.now(),
+        memberUserIds: memberIds,
+        members: memberMap,
+        voiceParticipants: new Map(),
+        messages: [],
+      };
+      fixedServers.set(srv.id, srv);
+      inviteIndex.set(srv.inviteCode, srv.id);
+      voiceRoomToServerId.set(srv.voiceRoomId, srv.id);
+    }
+    console.log(`[kave] Loaded ${fixedServers.size} fixed server(s) from disk`);
+  } catch (err) {
+    console.error('[kave] Failed to load servers.json:', err);
+  }
+}
+
+loadServersFromDisk();
+
+function syncServerVoiceState(voiceRoomId, { clearMessagesIfEmpty = false } = {}) {
+  const serverId = voiceRoomToServerId.get(voiceRoomId);
+  if (!serverId) return;
+  const srv = fixedServers.get(serverId);
+  if (!srv) return;
+
+  const room = rooms.get(voiceRoomId);
+  srv.voiceParticipants = room ? new Map(room.participants) : new Map();
+  const participants = Array.from(srv.voiceParticipants.values());
+
+  io.to(`server:${srv.id}`).emit('server:voice-state', {
+    serverId: srv.id,
+    participants,
+  });
+  io.emit('server:voice-count', {
+    serverId: srv.id,
+    voiceCount: participants.length,
+  });
+
+  if (clearMessagesIfEmpty && participants.length === 0) {
+    srv.messages = [];
+    io.to(`server:${srv.id}`).emit('server:messages-cleared', {
+      serverId: srv.id,
+      reason: 'voice-empty',
+      timestamp: Date.now(),
+    });
+  }
+}
+
 function toPublicUser(u) {
   return {
     id: u.id,
@@ -68,6 +621,7 @@ function deliverOrQueue(userId, event, payload) {
   if (queue.length > MAX_PENDING_QUEUE) {
     queue.shift();
   }
+  savePendingQueuesToDisk();
 }
 
 io.on('connection', (socket) => {
@@ -97,17 +651,36 @@ io.on('connection', (socket) => {
         hostId: room.hostId,
       });
     }
+
+    // If this voice room belongs to a Fixed Server, sync voice state and wipe messages when empty
+    if (voiceRoomToServerId.has(currentRoomId)) {
+      syncServerVoiceState(currentRoomId, { clearMessagesIfEmpty: true });
+    }
   };
 
-  socket.on('join-room', ({ roomId, roomName, password, userName, muted = false, deafened = false } = {}) => {
+  socket.on('join-room', ({ roomId, roomName, password, userName, userId, avatarUrl, muted = false, deafened = false } = {}) => {
     const cleanRoomId = String(roomId || '')
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9_-]/g, '')
-      .slice(0, 16);
+      .slice(0, 32);
     if (!cleanRoomId) return;
 
-    if (rooms.has(cleanRoomId)) {
+    const linkedServerId = voiceRoomToServerId.get(cleanRoomId);
+    const linkedServer = linkedServerId ? fixedServers.get(linkedServerId) : null;
+
+    if (linkedServer) {
+      const cleanUserId = String(userId || registeredUserId || '').trim();
+      const isMember = cleanUserId && linkedServer.memberUserIds.has(cleanUserId);
+      if (linkedServer.password && !isMember && String(password || '') !== linkedServer.password) {
+        socket.emit('room-auth-required', {
+          roomId: cleanRoomId,
+          roomName: linkedServer.name,
+          wrongPassword: Boolean(password),
+        });
+        return;
+      }
+    } else if (rooms.has(cleanRoomId)) {
       const existingRoom = rooms.get(cleanRoomId);
       if (existingRoom.password && String(password || '') !== existingRoom.password) {
         socket.emit('room-auth-required', {
@@ -125,8 +698,12 @@ io.on('connection', (socket) => {
     if (!rooms.has(cleanRoomId)) {
       rooms.set(cleanRoomId, {
         id: cleanRoomId,
-        name: String(roomName || '').trim().slice(0, 32) || ('Sala #' + cleanRoomId),
-        password: String(password || '').trim().slice(0, 32),
+        name: linkedServer
+          ? `${linkedServer.name} • ${linkedServer.voiceChannelName}`
+          : String(roomName || '').trim().slice(0, 32) || ('Sala #' + cleanRoomId),
+        password: linkedServer
+          ? linkedServer.password
+          : String(password || '').trim().slice(0, 32),
         hostId: socket.id,
         participants: new Map(),
         messages: [],
@@ -134,9 +711,17 @@ io.on('connection', (socket) => {
     }
     const room = rooms.get(cleanRoomId);
 
+    const cleanUidForAvatar = String(userId || registeredUserId || '').trim();
+    const resolvedAvatar =
+      String(avatarUrl || '').trim() ||
+      usersDirectory.get(cleanUidForAvatar)?.avatarUrl ||
+      usersById.get(cleanUidForAvatar)?.avatar_url ||
+      '';
+
     const participant = {
       id: socket.id,
       name: (userName || 'Convidado').trim().slice(0, 24),
+      avatarUrl: resolvedAvatar,
       muted: Boolean(muted),
       deafened: Boolean(deafened),
       speaking: false,
@@ -162,6 +747,10 @@ io.on('connection', (socket) => {
 
     // Notify existing participants
     socket.to(cleanRoomId).emit('user-joined', participant);
+
+    if (linkedServer) {
+      syncServerVoiceState(cleanRoomId);
+    }
   });
 
   socket.on('room:update', ({ name, code, password } = {}, cb) => {
@@ -247,6 +836,10 @@ io.on('connection', (socket) => {
       id: socket.id,
       ...user,
     });
+
+    if (voiceRoomToServerId.has(currentRoomId)) {
+      syncServerVoiceState(currentRoomId);
+    }
   });
 
   // Basic room chat
@@ -290,6 +883,11 @@ io.on('connection', (socket) => {
   socket.on('webrtc-ice-candidate', ({ to, candidate }) => {
     if (!to || !candidate) return;
     io.to(to).emit('webrtc-ice-candidate', { from: socket.id, candidate });
+  });
+
+  socket.on('webrtc-request-renegotiate', ({ to }) => {
+    if (!to) return;
+    io.to(to).emit('webrtc-request-renegotiate', { from: socket.id });
   });
 
   // Latency ping
@@ -355,9 +953,11 @@ io.on('connection', (socket) => {
         socket.emit(item.event, item.payload);
       }
       pendingQueues.delete(cleanId);
+      savePendingQueuesToDisk();
     }
 
     io.emit('social:presence', { userId: cleanId, online: true });
+    broadcastPresenceForUserServers(cleanId, cleanName);
   });
 
   socket.on('social:presence-check', ({ userIds } = {}, cb) => {
@@ -381,8 +981,9 @@ io.on('connection', (socket) => {
       const targetEmail = q.toLowerCase();
       for (const u of usersDirectory.values()) {
         if (u.id === registeredUserId) continue;
-        if (u.email && u.email === targetEmail) {
+        if (u.email && u.email.toLowerCase().includes(targetEmail)) {
           matches.push(u);
+          if (matches.length >= 15) break;
         }
       }
     } else if (q.length >= 2) {
@@ -415,15 +1016,17 @@ io.on('connection', (socket) => {
     cb?.({ ok: true });
   });
 
-  socket.on('friend:respond', ({ toUserId, accepted } = {}, cb) => {
+  socket.on('friend:respond', ({ toUserId, fromUserId, accepted, accept } = {}, cb) => {
+    const targetId = toUserId || fromUserId;
+    const isAccepted = accepted !== undefined ? Boolean(accepted) : Boolean(accept);
     const responder = registeredUserId ? usersDirectory.get(registeredUserId) : null;
-    if (!responder || !toUserId || toUserId === registeredUserId) {
+    if (!responder || !targetId || targetId === registeredUserId) {
       cb?.({ ok: false, error: 'Solicitação inválida.' });
       return;
     }
 
-    if (accepted) {
-      deliverOrQueue(toUserId, 'friend:accepted', {
+    if (isAccepted) {
+      deliverOrQueue(targetId, 'friend:accepted', {
         friend: toPublicUser(responder),
         timestamp: Date.now(),
       });
@@ -458,10 +1061,14 @@ io.on('connection', (socket) => {
 
   socket.on(
     'dm:send',
-    ({ conversationId, type, recipientIds, text, conversationName, members } = {}, cb) => {
+    ({ conversationId, type, recipientIds, text, imageUrl, conversationName, members } = {}, cb) => {
       const sender = registeredUserId ? usersDirectory.get(registeredUserId) : null;
       const cleanText = String(text || '').trim().slice(0, 1000);
-      if (!sender || !cleanText) {
+      const cleanImageUrl =
+        typeof imageUrl === 'string' && imageUrl.startsWith('data:image/') && imageUrl.length <= 4_500_000
+          ? imageUrl
+          : undefined;
+      if (!sender || (!cleanText && !cleanImageUrl)) {
         cb?.({ ok: false, error: 'Mensagem inválida.' });
         return;
       }
@@ -472,6 +1079,7 @@ io.on('connection', (socket) => {
         senderId: registeredUserId,
         senderName: sender.name,
         text: cleanText,
+        ...(cleanImageUrl ? { imageUrl: cleanImageUrl } : {}),
         timestamp: Date.now(),
       };
 
@@ -495,6 +1103,277 @@ io.on('connection', (socket) => {
     }
   );
 
+  // =========================================================================
+  // Fixed Servers (1 Voice Channel + 1 Text Channel, messages wiped on empty voice)
+  // =========================================================================
+
+  socket.on('server:create', ({ name, password, ownerId, ownerName } = {}, cb) => {
+    const cleanName = String(name || '').trim().slice(0, 32);
+    if (!cleanName) {
+      cb?.({ ok: false, error: 'Informe um nome para o servidor.' });
+      return;
+    }
+
+    const uid = String(ownerId || registeredUserId || '').trim();
+    const id = `srv_${crypto.randomBytes(4).toString('hex')}`;
+    const inviteCode = generateUniqueInviteCode();
+    const voiceRoomId = `SRV_${id.toUpperCase()}`;
+
+    const srv = {
+      id,
+      inviteCode,
+      name: cleanName,
+      password: String(password || '').trim().slice(0, 32),
+      ownerId: uid,
+      voiceRoomId,
+      voiceChannelName: 'Voz Geral',
+      textChannelName: 'chat-geral',
+      createdAt: Date.now(),
+      memberUserIds: new Set(uid ? [uid] : []),
+      members: new Map(),
+      voiceParticipants: new Map(),
+      messages: [],
+    };
+    if (uid) {
+      upsertServerMember(srv, uid, ownerName);
+    }
+
+    fixedServers.set(srv.id, srv);
+    inviteIndex.set(srv.inviteCode, srv.id);
+    voiceRoomToServerId.set(srv.voiceRoomId, srv.id);
+    saveServersToDisk();
+
+    socket.join(`server:${srv.id}`);
+    cb?.({
+      ok: true,
+      server: toPublicServer(srv),
+      messages: srv.messages,
+      voiceParticipants: [],
+      members: getServerMembersList(srv),
+    });
+  });
+
+  socket.on('server:join-by-invite', ({ inviteCode, password, userId, userName } = {}, cb) => {
+    const cleanCode = String(inviteCode || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    if (!cleanCode) {
+      cb?.({ ok: false, error: 'Código de convite inválido.' });
+      return;
+    }
+
+    const serverId = inviteIndex.get(cleanCode);
+    const srv = serverId ? fixedServers.get(serverId) : null;
+    if (!srv) {
+      cb?.({ ok: false, error: 'Servidor não encontrado para este convite.' });
+      return;
+    }
+
+    const uid = String(userId || registeredUserId || '').trim();
+    const alreadyMember = uid && srv.memberUserIds.has(uid);
+
+    if (srv.password && !alreadyMember && String(password || '') !== srv.password) {
+      cb?.({
+        ok: false,
+        authRequired: true,
+        wrongPassword: Boolean(password),
+        serverPreview: {
+          id: srv.id,
+          name: srv.name,
+          inviteCode: srv.inviteCode,
+        },
+      });
+      return;
+    }
+
+    if (uid && upsertServerMember(srv, uid, userName)) {
+      saveServersToDisk();
+      broadcastServerMembers(srv);
+    }
+
+    socket.join(`server:${srv.id}`);
+    cb?.({
+      ok: true,
+      server: toPublicServer(srv),
+      messages: srv.messages,
+      voiceParticipants: Array.from(srv.voiceParticipants.values()),
+      members: getServerMembersList(srv),
+    });
+  });
+
+  socket.on('server:subscribe', ({ serverId, userId } = {}, cb) => {
+    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+    if (!srv) {
+      cb?.({ ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+
+    const uid = String(userId || registeredUserId || '').trim();
+    if (!uid || !srv.memberUserIds.has(uid)) {
+      cb?.({
+        ok: false,
+        inviteRequired: true,
+        error: 'Acesso permitido apenas via link de convite.',
+      });
+      return;
+    }
+
+    socket.join(`server:${srv.id}`);
+    cb?.({
+      ok: true,
+      server: toPublicServer(srv),
+      messages: srv.messages,
+      voiceParticipants: Array.from(srv.voiceParticipants.values()),
+      members: getServerMembersList(srv),
+    });
+  });
+
+  socket.on('server:sync-list', ({ userId } = {}, cb) => {
+    const uid = String(userId || registeredUserId || '').trim();
+    const list = [];
+    if (uid) {
+      for (const srv of fixedServers.values()) {
+        if (!srv.memberUserIds.has(uid)) continue;
+        socket.join(`server:${srv.id}`);
+        list.push(toPublicServer(srv));
+      }
+    }
+    cb?.({ ok: true, servers: list });
+  });
+
+  socket.on('server:typing', ({ serverId, userId, userName, avatarUrl, isTyping } = {}) => {
+    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+    const uid = String(userId || registeredUserId || '').trim();
+    if (!srv || !uid || !srv.memberUserIds.has(uid)) return;
+    socket.to(`server:${srv.id}`).emit('server:typing', {
+      serverId: srv.id,
+      userId: uid,
+      userName: String(userName || usersDirectory.get(uid)?.name || 'Usuário').slice(0, 24),
+      avatarUrl: String(avatarUrl || usersDirectory.get(uid)?.avatarUrl || usersById.get(uid)?.avatar_url || ''),
+      isTyping: Boolean(isTyping),
+    });
+  });
+
+  socket.on('dm:typing', ({ conversationId, toUserIds, senderId, senderName, avatarUrl, isTyping } = {}) => {
+    const uid = String(senderId || registeredUserId || '').trim();
+    if (!conversationId || !uid || !Array.isArray(toUserIds)) return;
+    const payload = {
+      conversationId,
+      userId: uid,
+      userName: String(senderName || usersDirectory.get(uid)?.name || 'Usuário').slice(0, 24),
+      avatarUrl: String(avatarUrl || usersDirectory.get(uid)?.avatarUrl || usersById.get(uid)?.avatar_url || ''),
+      isTyping: Boolean(isTyping),
+    };
+    for (const targetId of toUserIds) {
+      if (!targetId || targetId === uid) continue;
+      const targetUser = usersDirectory.get(String(targetId));
+      if (targetUser && targetUser.sockets.size > 0) {
+        for (const sid of targetUser.sockets) {
+          io.to(sid).emit('dm:typing', payload);
+        }
+      }
+    }
+  });
+
+  socket.on('server:chat-send', ({ serverId, text, imageUrl, senderId, senderName, senderAvatarUrl } = {}, cb) => {
+    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+    const cleanText = String(text || '').trim().slice(0, 1000);
+    const cleanImageUrl =
+      typeof imageUrl === 'string' && imageUrl.startsWith('data:image/') && imageUrl.length <= 4_500_000
+        ? imageUrl
+        : undefined;
+    if (!srv || (!cleanText && !cleanImageUrl)) {
+      cb?.({ ok: false, error: 'Mensagem ou servidor inválido.' });
+      return;
+    }
+
+    const uid = String(senderId || registeredUserId || socket.id).trim();
+    const authorRecord = uid ? usersDirectory.get(uid) : null;
+    const authRecord = uid ? usersById.get(uid) : null;
+    const cleanSenderName =
+      String(senderName || authorRecord?.name || authRecord?.name || 'Convidado').trim().slice(0, 24) || 'Convidado';
+    const resolvedAvatar =
+      String(senderAvatarUrl || '').trim() ||
+      authorRecord?.avatarUrl ||
+      authRecord?.avatar_url ||
+      '';
+
+    const msg = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      senderId: uid,
+      senderName: cleanSenderName,
+      avatarUrl: resolvedAvatar || undefined,
+      ...(cleanImageUrl ? { imageUrl: cleanImageUrl } : {}),
+      text: cleanText,
+      timestamp: Date.now(),
+    };
+
+    srv.messages.push(msg);
+    if (srv.messages.length > MAX_SERVER_MESSAGES) {
+      srv.messages.shift();
+    }
+
+    io.to(`server:${srv.id}`).emit('server:chat-message', {
+      serverId: srv.id,
+      message: msg,
+    });
+
+    cb?.({ ok: true, message: msg });
+  });
+
+  socket.on('server:update', ({ serverId, userId, name, password, regenerateInvite } = {}, cb) => {
+    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+    if (!srv) {
+      cb?.({ ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+    const uid = String(userId || registeredUserId || '').trim();
+    if (srv.ownerId && uid !== srv.ownerId) {
+      cb?.({ ok: false, error: 'Apenas o criador do servidor pode editá-lo.' });
+      return;
+    }
+
+    if (name !== undefined) {
+      const cleanName = String(name).trim().slice(0, 32);
+      if (cleanName) srv.name = cleanName;
+    }
+    if (password !== undefined) {
+      srv.password = String(password).trim().slice(0, 32);
+    }
+    if (regenerateInvite) {
+      inviteIndex.delete(srv.inviteCode);
+      srv.inviteCode = generateUniqueInviteCode();
+      inviteIndex.set(srv.inviteCode, srv.id);
+    }
+
+    saveServersToDisk();
+    const publicSrv = toPublicServer(srv);
+    io.to(`server:${srv.id}`).emit('server:updated', { server: publicSrv });
+    cb?.({ ok: true, server: publicSrv });
+  });
+
+  socket.on('server:delete', ({ serverId, userId } = {}, cb) => {
+    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+    if (!srv) {
+      cb?.({ ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+    const uid = String(userId || registeredUserId || '').trim();
+    if (srv.ownerId && uid !== srv.ownerId) {
+      cb?.({ ok: false, error: 'Apenas o criador pode excluir o servidor.' });
+      return;
+    }
+
+    fixedServers.delete(srv.id);
+    inviteIndex.delete(srv.inviteCode);
+    voiceRoomToServerId.delete(srv.voiceRoomId);
+    saveServersToDisk();
+
+    io.to(`server:${srv.id}`).emit('server:deleted', { serverId: srv.id });
+    cb?.({ ok: true });
+  });
+
   socket.on('leave-room', handleLeave);
   socket.on('disconnect', () => {
     handleLeave();
@@ -509,6 +1388,7 @@ io.on('connection', (socket) => {
             online: false,
             lastSeen: user.lastSeen,
           });
+          broadcastPresenceForUserServers(registeredUserId);
         }
       }
       registeredUserId = null;

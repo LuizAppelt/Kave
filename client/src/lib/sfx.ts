@@ -65,12 +65,12 @@ export const sfx = {
  * Deterministic accent color palette for user avatars based on name/id.
  */
 const AVATAR_STYLES = [
-  'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
-  'bg-amber-500/20 text-amber-300 border-amber-500/30',
-  'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
-  'bg-sky-500/20 text-sky-300 border-sky-500/30',
-  'bg-violet-500/20 text-violet-300 border-violet-500/30',
-  'bg-rose-500/20 text-rose-300 border-rose-500/30',
+  'bg-[#252a4a] text-[#c7d2fe] border-transparent',
+  'bg-[#332614] text-[#fde68a] border-transparent',
+  'bg-[#152e22] text-[#a7f3d0] border-transparent',
+  'bg-[#162b3b] text-[#bae6fd] border-transparent',
+  'bg-[#2a1e3f] text-[#ddd6fe] border-transparent',
+  'bg-[#381b24] text-[#fecdd3] border-transparent',
 ];
 
 export function getAvatarStyle(seed: string): string {

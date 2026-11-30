@@ -265,9 +265,6 @@ export function FriendsModal({
                             <div className="truncate text-xs font-semibold text-[var(--kave-text)]">
                               {user.name}
                             </div>
-                            <div className="text-[10px] text-[var(--kave-muted)]">
-                              {user.online ? 'Online' : 'Offline'}
-                            </div>
                           </div>
                         </div>
 

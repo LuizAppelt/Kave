@@ -2,107 +2,110 @@
 
 :root,
 [data-theme="cyber-nocturne"] {
-  --kave-bg: #000000;
-  --kave-sidebar: #05060b;
-  --kave-userbar: #030408;
-  --kave-surface: #080910;
-  --kave-surface-hover: rgba(255, 255, 255, 0.05);
-  --kave-border: rgba(0, 229, 255, 0.13);
-  --kave-border-subtle: rgba(255, 255, 255, 0.07);
-  --kave-text: #f4f4f8;
-  --kave-muted: #8a8da0;
-  --kave-primary: #ff0055;
-  --kave-primary-hover: #ff1f6a;
+  /* 4-Tier Ultra-Deep Dark Tonal Elevation System */
+  --kave-userbar: #040406;       /* Level 1: Server Rail & User Dock */
+  --kave-sidebar: #07080a;       /* Level 2: Channels & Members Sidebars */
+  --kave-bg: #0b0c0f;            /* Level 3: Main Chat & Stage Canvas */
+  --kave-surface: #111318;       /* Level 4: Input Bar, Cards & Popovers */
+  --kave-surface-hover: #171a21;
+  --kave-border: #191c24;
+  --kave-border-subtle: #101217;
+  --kave-text: #f2f3f5;
+  --kave-muted: #8a919b;
+
+  /* Authorial Accent & Voice Status Colors */
+  --kave-primary: #6366f1;
+  --kave-primary-hover: #4f46e5;
   --kave-primary-fg: #ffffff;
-  --kave-primary-soft: rgba(255, 0, 85, 0.14);
-  --kave-primary-border: rgba(255, 0, 85, 0.42);
-  --kave-primary-glow: 0 0 22px rgba(255, 0, 85, 0.34);
-  --kave-secondary: #00e5ff;
-  --kave-secondary-soft: rgba(0, 229, 255, 0.14);
-  --kave-secondary-border: rgba(0, 229, 255, 0.38);
-  --kave-tertiary: #9d4edd;
-  --kave-tertiary-soft: rgba(157, 78, 221, 0.16);
-  --kave-tertiary-border: rgba(157, 78, 221, 0.42);
-  --kave-online: #00e5ff;
-  --kave-meter-gradient: linear-gradient(90deg, #ff0055 0%, #9d4edd 50%, #00e5ff 100%);
+  --kave-primary-soft: #151726;
+  --kave-primary-border: #2a2d47;
+  --kave-primary-glow: none;
+  --kave-secondary: #10b981;
+  --kave-secondary-soft: #0e1e1a;
+  --kave-secondary-border: #19382e;
+  --kave-tertiary: #f59e0b;
+  --kave-tertiary-soft: #1e180e;
+  --kave-tertiary-border: #3b2d17;
+  --kave-online: #10b981;
+  --kave-meter-gradient: #10b981;
 }
 
 [data-theme="obsidian"] {
-  --kave-bg: #000000;
-  --kave-sidebar: #060608;
-  --kave-userbar: #040406;
-  --kave-surface: #0a0a0d;
-  --kave-surface-hover: rgba(255, 255, 255, 0.05);
-  --kave-border: rgba(255, 255, 255, 0.09);
-  --kave-border-subtle: rgba(255, 255, 255, 0.06);
-  --kave-text: #f4f4f5;
-  --kave-muted: #8e8e98;
+  --kave-userbar: #030305;
+  --kave-sidebar: #070709;
+  --kave-bg: #0a0b0e;
+  --kave-surface: #101216;
+  --kave-surface-hover: #16181e;
+  --kave-border: #181a20;
+  --kave-border-subtle: #0f1115;
+  --kave-text: #f3f4f6;
+  --kave-muted: #8b919c;
   --kave-primary: #f59e0b;
-  --kave-primary-hover: #fbbf24;
-  --kave-primary-fg: #000000;
-  --kave-primary-soft: rgba(245, 158, 11, 0.14);
-  --kave-primary-border: rgba(245, 158, 11, 0.4);
-  --kave-primary-glow: 0 0 20px rgba(245, 158, 11, 0.25);
-  --kave-secondary: #6366f1;
-  --kave-secondary-soft: rgba(99, 102, 241, 0.18);
-  --kave-secondary-border: rgba(99, 102, 241, 0.4);
-  --kave-tertiary: #10b981;
-  --kave-tertiary-soft: rgba(16, 185, 129, 0.14);
-  --kave-tertiary-border: rgba(16, 185, 129, 0.38);
+  --kave-primary-hover: #d97706;
+  --kave-primary-fg: #040406;
+  --kave-primary-soft: #1d180e;
+  --kave-primary-border: #382d16;
+  --kave-primary-glow: none;
+  --kave-secondary: #10b981;
+  --kave-secondary-soft: #0e1e1a;
+  --kave-secondary-border: #19382e;
+  --kave-tertiary: #6366f1;
+  --kave-tertiary-soft: #151726;
+  --kave-tertiary-border: #2a2d47;
   --kave-online: #10b981;
-  --kave-meter-gradient: linear-gradient(90deg, #10b981 0%, #fbbf24 55%, #818cf8 100%);
+  --kave-meter-gradient: #10b981;
 }
 
 [data-theme="ember"] {
-  --kave-bg: #080706;
-  --kave-sidebar: #0e0c0a;
-  --kave-userbar: #0a0807;
+  --kave-userbar: #050404;
+  --kave-sidebar: #090807;
+  --kave-bg: #0d0b0a;
   --kave-surface: #141210;
-  --kave-surface-hover: rgba(245, 239, 230, 0.05);
-  --kave-border: rgba(255, 107, 53, 0.16);
-  --kave-border-subtle: rgba(245, 239, 230, 0.07);
+  --kave-surface-hover: #1c1917;
+  --kave-border: #1e1b18;
+  --kave-border-subtle: #12100e;
   --kave-text: #f5efe6;
-  --kave-muted: #a09486;
-  --kave-primary: #ff6b35;
-  --kave-primary-hover: #ff8254;
-  --kave-primary-fg: #080706;
-  --kave-primary-soft: rgba(255, 107, 53, 0.15);
-  --kave-primary-border: rgba(255, 107, 53, 0.42);
-  --kave-primary-glow: 0 0 22px rgba(255, 107, 53, 0.3);
-  --kave-secondary: #eab308;
-  --kave-secondary-soft: rgba(234, 179, 8, 0.15);
-  --kave-secondary-border: rgba(234, 179, 8, 0.38);
-  --kave-tertiary: #f97316;
-  --kave-tertiary-soft: rgba(249, 115, 22, 0.14);
-  --kave-tertiary-border: rgba(249, 115, 22, 0.38);
-  --kave-online: #34d399;
-  --kave-meter-gradient: linear-gradient(90deg, #ff6b35 0%, #eab308 65%, #fde047 100%);
+  --kave-muted: #968b7f;
+  --kave-primary: #ea580c;
+  --kave-primary-hover: #c2410c;
+  --kave-primary-fg: #ffffff;
+  --kave-primary-soft: #1f140f;
+  --kave-primary-border: #3d2419;
+  --kave-primary-glow: none;
+  --kave-secondary: #10b981;
+  --kave-secondary-soft: #0e1e1a;
+  --kave-secondary-border: #19382e;
+  --kave-tertiary: #eab308;
+  --kave-tertiary-soft: #1f1b0f;
+  --kave-tertiary-border: #3d3418;
+  --kave-online: #10b981;
+  --kave-meter-gradient: #10b981;
 }
 
 [data-theme="echo"] {
-  --kave-bg: #000000;
-  --kave-sidebar: #08090c;
-  --kave-userbar: #050608;
-  --kave-surface: #0d0e12;
-  --kave-surface-hover: rgba(236, 238, 242, 0.05);
-  --kave-border: rgba(163, 230, 53, 0.14);
-  --kave-border-subtle: rgba(236, 238, 242, 0.07);
-  --kave-text: #eceef2;
-  --kave-muted: #8b91a0;
-  --kave-primary: #a3e635;
-  --kave-primary-hover: #bef264;
-  --kave-primary-fg: #000000;
-  --kave-primary-soft: rgba(163, 230, 53, 0.14);
-  --kave-primary-border: rgba(163, 230, 53, 0.4);
-  --kave-primary-glow: 0 0 22px rgba(163, 230, 53, 0.28);
-  --kave-secondary: #22d3ee;
-  --kave-secondary-soft: rgba(34, 211, 238, 0.14);
-  --kave-secondary-border: rgba(34, 211, 238, 0.38);
+  --kave-userbar: #030405;
+  --kave-sidebar: #07090b;
+  --kave-bg: #0b0d0f;
+  --kave-surface: #111518;
+  --kave-surface-hover: #171c21;
+  --kave-border: #191e24;
+  --kave-border-subtle: #101317;
+  --kave-text: #eef1f4;
+  --kave-muted: #848d97;
+  --kave-primary: #10b981;
+  --kave-primary-hover: #059669;
+  --kave-primary-fg: #ffffff;
+  --kave-primary-soft: #0e1e1a;
+  --kave-primary-border: #19382e;
+  --kave-primary-glow: none;
+  --kave-secondary: #6366f1;
+  --kave-secondary-soft: #151726;
+  --kave-secondary-border: #2a2d47;
   --kave-tertiary: #38bdf8;
-  --kave-tertiary-soft: rgba(56, 189, 248, 0.14);
-  --kave-tertiary-border: rgba(56, 189, 248, 0.38);
-  --kave-online: #a3e635;
-  --kave-meter-gradient: linear-gradient(90deg, #a3e635 0%, #22d3ee 100%);
+  --kave-tertiary-soft: #0f1a21;
+  --kave-tertiary-border: #1c313e;
+  --kave-online: #10b981;
+  --kave-meter-gradient: #10b981;
 }
 
 @layer base {
@@ -114,6 +117,7 @@
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     margin: 0;
     background-color: var(--kave-bg);
     color: var(--kave-text);
@@ -126,6 +130,14 @@
   }
 }
 
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 .font-display {
   font-family: "Outfit", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
 }
@@ -134,23 +146,23 @@
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* OLED minimal dark scrollbar */
+/* Subtle dark scrollbar */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #1f1f24;
+  background: #121419;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--kave-primary);
+  background: #1f222a;
 }
 
-/* Modo FPS: desativa animações, transições, sombras e blurs da interface sem afetar áudio/vídeo */
+/* Modo FPS: desativa animações, transições e sombras da interface sem afetar áudio/vídeo */
 .fps-mode *,
 .fps-mode *::before,
 .fps-mode *::after {
@@ -158,11 +170,169 @@
   animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
   scroll-behavior: auto !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   box-shadow: none !important;
 }
 
-.fps-mode *:not(video) {
-  filter: none !important;
+/* 3D Physical Impact Splash Logo Animations (GPU-only: transform & opacity) */
+@keyframes kave-piece-left {
+  0% {
+    opacity: 0;
+    transform: translate3d(-130px, 24px, 120px) rotateY(-38deg) rotateZ(-12deg) scale(1.15);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateY(0deg) rotateZ(0deg) scale(1);
+  }
+}
+
+@keyframes kave-piece-right {
+  0% {
+    opacity: 0;
+    transform: translate3d(130px, 36px, 100px) rotateY(38deg) rotateZ(12deg) scale(1.15);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateY(0deg) rotateZ(0deg) scale(1);
+  }
+}
+
+@keyframes kave-piece-top {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -120px, 160px) rotateX(42deg) scale(1.2);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) scale(1);
+  }
+}
+
+@keyframes kave-cube-recoil {
+  0% {
+    transform: scale(1) rotateX(0deg) rotateY(0deg);
+  }
+  25% {
+    transform: scale(0.92) rotateX(-6deg) rotateY(4deg);
+  }
+  65% {
+    transform: scale(1.03) rotateX(2deg) rotateY(-1deg);
+  }
+  100% {
+    transform: scale(1) rotateX(0deg) rotateY(0deg);
+  }
+}
+
+@keyframes kave-camera-shake {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  20% {
+    transform: translate3d(3px, -2px, 0);
+  }
+  45% {
+    transform: translate3d(-3px, 2px, 0);
+  }
+  70% {
+    transform: translate3d(2px, 1px, 0);
+  }
+  85% {
+    transform: translate3d(-1px, -1px, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kave-contact-shadow {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.5);
+  }
+  44% {
+    opacity: 0.45;
+    transform: scaleX(1);
+  }
+  58% {
+    opacity: 0.75;
+    transform: scaleX(0.85);
+  }
+  75%, 100% {
+    opacity: 0.45;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes kave-reduced-fade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.kave-splash-stage {
+  perspective: 900px;
+  transform-style: preserve-3d;
+}
+
+.kave-splash-camera {
+  animation: kave-camera-shake 120ms cubic-bezier(0.36, 0.07, 0.19, 0.97) 440ms both;
+  will-change: transform;
+}
+
+.kave-splash-recoil {
+  transform-style: preserve-3d;
+  animation: kave-cube-recoil 220ms cubic-bezier(0.22, 1, 0.36, 1) 430ms both;
+  will-change: transform;
+}
+
+.kave-splash-piece-left {
+  animation: kave-piece-left 340ms cubic-bezier(0.22, 1, 0.36, 1) 0ms both;
+  will-change: transform, opacity;
+}
+
+.kave-splash-piece-right {
+  animation: kave-piece-right 340ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+  will-change: transform, opacity;
+}
+
+.kave-splash-piece-top {
+  animation: kave-piece-top 340ms cubic-bezier(0.22, 1, 0.36, 1) 140ms both;
+  will-change: transform, opacity;
+}
+
+.kave-splash-shadow {
+  animation: kave-contact-shadow 650ms cubic-bezier(0.22, 1, 0.36, 1) 0ms both;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kave-splash-camera,
+  .kave-splash-recoil,
+  .kave-splash-piece-left,
+  .kave-splash-piece-right,
+  .kave-splash-piece-top {
+    animation: kave-reduced-fade 220ms ease-out both !important;
+  }
+  .kave-splash-shadow {
+    animation: none !important;
+    opacity: 0.45;
+  }
+}
+
+/* Typing indicator sequential bouncing dots */
+@keyframes kave-typing-dot {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-5px);
+    opacity: 1;
+  }
+}
+
+.kave-typing-dot {
+  animation: kave-typing-dot 1.05s ease-in-out infinite;
 }

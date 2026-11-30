@@ -2,17 +2,14 @@ import { useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
-  Hash,
   Plus,
-  Trash2,
-  Tv,
   Users,
 } from 'lucide-react';
 import type {
   Conversation,
+  FixedServer,
   FriendRequest,
   PublicUser,
-  RecentRoom,
   UserProfile,
 } from '../types';
 import { getAvatarStyle } from '../lib/sfx';
@@ -21,13 +18,11 @@ import { ChatPanel } from './ChatPanel';
 import { FriendsModal } from './FriendsModal';
 
 interface CallSidebarDrawerProps {
-  activeRoomId: string;
   userProfile: UserProfile;
   onChangeUserEmail: (email: string) => void;
-  recentRooms: RecentRoom[];
-  onRemoveRecentRoom: (id: string) => void;
   onJoinRoom: (roomId: string, label?: string) => void;
-  onCreateInstantRoom: () => void;
+  servers: FixedServer[];
+  onOpenServer: (server: FixedServer) => void;
   friends: PublicUser[];
   friendRequests: FriendRequest[];
   conversations: Conversation[];
@@ -43,13 +38,11 @@ interface CallSidebarDrawerProps {
 }
 
 export function CallSidebarDrawer({
-  activeRoomId,
   userProfile,
   onChangeUserEmail,
-  recentRooms,
-  onRemoveRecentRoom,
   onJoinRoom,
-  onCreateInstantRoom,
+  servers,
+  onOpenServer,
   friends,
   friendRequests,
   conversations,
@@ -98,20 +91,12 @@ export function CallSidebarDrawer({
             </button>
           </div>
 
-          {/* Quick Actions: Nova Sala + Novo Grupo */}
-          <div className="grid grid-cols-2 gap-2 p-3 pb-2">
-            <button
-              type="button"
-              onClick={onCreateInstantRoom}
-              className="flex items-center justify-center gap-1.5 rounded-xl bg-[var(--kave-primary-soft)] px-2.5 py-2 text-xs font-semibold text-[var(--kave-text)] border border-[var(--kave-primary-border)] hover:bg-[var(--kave-primary)] hover:text-[var(--kave-primary-fg)] transition-colors cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Nova Sala
-            </button>
+          {/* Quick Action: Novo Grupo */}
+          <div className="p-3 pb-2">
             <button
               type="button"
               onClick={() => setShowFriendsModal(true)}
-              className="relative flex items-center justify-center gap-1.5 rounded-xl bg-white/[0.04] px-2.5 py-2 text-xs font-semibold text-[var(--kave-text)] border border-[var(--kave-border-subtle)] hover:border-[var(--kave-primary-border)] hover:bg-[var(--kave-surface-hover)] transition-colors cursor-pointer"
+              className="relative flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--kave-surface)] px-2.5 py-2 text-xs font-semibold text-[var(--kave-text)] border border-[var(--kave-border-subtle)] hover:border-[var(--kave-primary-border)] hover:bg-[var(--kave-surface-hover)] transition-colors cursor-pointer"
             >
               <Users className="h-3.5 w-3.5 text-[var(--kave-secondary)]" />
               Novo Grupo
@@ -123,74 +108,55 @@ export function CallSidebarDrawer({
             </button>
           </div>
 
-          {/* Scrollable Content: Rooms + Conversations */}
+          {/* Scrollable Content: Servers + Conversations */}
           <div className="flex-1 overflow-y-auto px-2.5 py-2">
-            <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-[var(--kave-muted)]">
-              Salas Recentes
-            </div>
-            {recentRooms.length === 0 ? (
-              <p className="px-2 py-2 text-xs text-[var(--kave-muted)]">
-                Nenhuma sala recente.
-              </p>
-            ) : (
-              <div className="space-y-1">
-                {recentRooms.map((room) => {
-                  const isCurrent = room.id === activeRoomId;
-                  return (
-                    <div
-                      key={room.id}
-                      className={`group flex items-center justify-between rounded-xl px-2.5 py-2 text-sm transition-colors border ${
-                        isCurrent
-                          ? 'bg-[var(--kave-primary-soft)] border-[var(--kave-primary-border)]'
-                          : 'border-transparent text-zinc-300 hover:bg-[var(--kave-surface-hover)]'
-                      }`}
-                    >
+            <div className="mb-3">
+              <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-[var(--kave-muted)]">
+                Servidores Fixos
+              </div>
+              {servers.length === 0 ? (
+                <p className="px-2 py-2 text-xs text-[var(--kave-muted)]">
+                  Nenhum servidor salvo.
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {servers.map((srv) => {
+                    const srvAvatarClass = getAvatarStyle(srv.name || 'kave');
+                    const voiceCount = srv.voiceCount || 0;
+                    return (
                       <button
+                        key={srv.id}
                         type="button"
-                        onClick={() => {
-                          if (!isCurrent) onJoinRoom(room.id, room.label);
-                        }}
-                        className="flex flex-1 items-center gap-2.5 text-left min-w-0 cursor-pointer"
+                        onClick={() => onOpenServer(srv)}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left border border-transparent hover:bg-[var(--kave-surface-hover)] transition-colors cursor-pointer"
                       >
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] border border-[var(--kave-border-subtle)] text-[var(--kave-muted)]">
-                          {room.label.toLowerCase().includes('filme') ? (
-                            <Tv className="h-3.5 w-3.5" />
-                          ) : (
-                            <Hash className="h-3.5 w-3.5" />
+                        <span
+                          className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border text-[10px] font-bold uppercase ${srvAvatarClass}`}
+                        >
+                          {(srv.name || 'S')[0]}
+                          {voiceCount > 0 && (
+                            <span className="absolute -bottom-1 -right-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[8px] font-bold text-black ring-2 ring-[var(--kave-sidebar)]">
+                              {voiceCount}
+                            </span>
                           )}
                         </span>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate text-xs font-medium text-[var(--kave-text)]">
-                              {room.label}
-                            </span>
-                            {isCurrent && (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
-                            )}
+                          <div className="truncate text-xs font-medium text-[var(--kave-text)]">
+                            {srv.name}
                           </div>
-                          <div className="text-[10px] text-[var(--kave-muted)] font-mono">
-                            {isCurrent ? `${room.id} • Em call` : room.id}
+                          <div className="truncate text-[10px] font-mono text-[var(--kave-muted)]">
+                            {voiceCount > 0 ? `${voiceCount} na voz` : srv.inviteCode}
                           </div>
                         </div>
                       </button>
-                      {!isCurrent && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveRecentRoom(room.id)}
-                          title="Remover sala"
-                          className="opacity-0 group-hover:opacity-100 p-1 text-[var(--kave-muted)] hover:text-rose-400 transition-opacity cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {/* Conversas & Amigos */}
-            <div className="mt-4 pt-3 border-t border-[var(--kave-border-subtle)]">
+            <div className="mt-2 pt-3 border-t border-[var(--kave-border-subtle)]">
               <div className="flex items-center justify-between px-2 pb-1.5">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--kave-muted)]">
                   Conversas &amp; Amigos
@@ -199,7 +165,7 @@ export function CallSidebarDrawer({
                   type="button"
                   onClick={() => setShowFriendsModal(true)}
                   title="Adicionar amigo ou criar grupo"
-                  className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--kave-border-subtle)] bg-white/[0.04] text-[var(--kave-muted)] hover:text-[var(--kave-text)] hover:border-[var(--kave-primary-border)] transition-colors cursor-pointer"
+                  className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--kave-border-subtle)] bg-[var(--kave-surface)] text-[var(--kave-muted)] hover:text-[var(--kave-text)] hover:border-[var(--kave-primary-border)] transition-colors cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
@@ -257,15 +223,13 @@ export function CallSidebarDrawer({
                           <div className="truncate text-xs font-medium text-[var(--kave-text)]">
                             {conv.name}
                           </div>
-                          <div className="truncate text-[10px] text-[var(--kave-muted)]">
-                            {conv.messages.length > 0
-                              ? conv.messages[conv.messages.length - 1].text
-                              : conv.type === 'group'
-                              ? `${conv.members.length} membros`
-                              : isOnline
-                              ? 'Online'
-                              : 'Offline'}
-                          </div>
+                          {(conv.messages.length > 0 || conv.type === 'group') && (
+                            <div className="truncate text-[10px] text-[var(--kave-muted)]">
+                              {conv.messages.length > 0
+                                ? conv.messages[conv.messages.length - 1].text
+                                : `${conv.members.length} membros`}
+                            </div>
+                          )}
                         </div>
                         {conv.unread > 0 && (
                           <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[var(--kave-primary)] px-1.5 text-[10px] font-bold text-[var(--kave-primary-fg)]">
@@ -309,9 +273,6 @@ export function CallSidebarDrawer({
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-xs font-medium text-[var(--kave-text)]">
                               {friend.name}
-                            </div>
-                            <div className="text-[10px] text-[var(--kave-muted)]">
-                              {friend.online ? 'Online' : 'Offline'}
                             </div>
                           </div>
                         </button>

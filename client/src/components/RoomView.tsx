@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import {
   Activity,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   Film,
   Headphones,
   HeadphoneOff,
   Lock,
+  Menu,
   MessageSquare,
   Mic,
   MicOff,
@@ -36,6 +39,8 @@ import type { ChatMessage, InputProfile, Participant, StreamSettings } from '../
 import { createMicSession, preferStereoOpusSdp, type MicSession } from '../lib/audio';
 import { srtToVttBlobUrl } from '../lib/srt';
 import { getAvatarStyle, sfx } from '../lib/sfx';
+import { UserAvatar } from './UserAvatar';
+import { ScreenShareModal, type ScreenShareConfig } from './ScreenShareModal';
 import { bindTauriCallControls, isTauriEnv } from '../lib/tauri';
 import {
   collectWebRTCStats,
@@ -50,12 +55,30 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
+export interface RoomServerContext {
+  serverName: string;
+  voiceChannelName: string;
+  textChannelName: string;
+  inviteLink: string;
+  userId: string;
+  messages: ChatMessage[];
+  onSendMessage: (text: string) => void;
+}
+
+export interface VoiceControlsBridge {
+  toggleMute: () => void;
+  toggleDeafen: () => void;
+  toggleScreenShare: () => void;
+  leave: () => void;
+}
+
 interface RoomViewProps {
   roomId: string;
   initialRoomName?: string;
   initialPassword?: string;
   onRoomMetaUpdated?: (oldId: string, newId: string, newName: string) => void;
   userName: string;
+  avatarUrl?: string;
   inputProfile: InputProfile;
   onChangeInputProfile: (profile: InputProfile) => void;
   selectedMicId: string;
@@ -63,7 +86,17 @@ interface RoomViewProps {
   fpsMode: boolean;
   onToggleFpsMode: () => void;
   sfxEnabled: boolean;
+  initialMuted?: boolean;
+  initialDeafened?: boolean;
   onLeave: () => void;
+  onOpenMobileNav?: () => void;
+  serverContext?: RoomServerContext;
+  onVoiceStateChange?: (state: {
+    muted: boolean;
+    deafened: boolean;
+    sharing: null | 'screen' | 'video';
+  }) => void;
+  voiceControlsRef?: MutableRefObject<VoiceControlsBridge | null>;
 }
 
 interface RemoteAudioProps {
@@ -211,6 +244,7 @@ export function RoomView({
   initialPassword,
   onRoomMetaUpdated,
   userName,
+  avatarUrl,
   inputProfile,
   onChangeInputProfile,
   selectedMicId,
@@ -218,7 +252,13 @@ export function RoomView({
   fpsMode,
   onToggleFpsMode,
   sfxEnabled,
+  initialMuted,
+  initialDeafened,
   onLeave,
+  onOpenMobileNav,
+  serverContext,
+  onVoiceStateChange,
+  voiceControlsRef,
 }: RoomViewProps) {
   const [connected, setConnected] = useState(false);
   const [selfId, setSelfId] = useState<string>('');
@@ -241,8 +281,10 @@ export function RoomView({
   const [editSaving, setEditSaving] = useState(false);
 
   const [participants, setParticipants] = useState<Participant[]>([]);
-  const [muted, setMuted] = useState(false);
-  const [deafened, setDeafened] = useState(false);
+  const [muted, setMuted] = useState<boolean>(() => Boolean(initialMuted || initialDeafened));
+  const [deafened, setDeafened] = useState<boolean>(() => Boolean(initialDeafened));
+  const initialMutedRef = useRef<boolean>(Boolean(initialMuted || initialDeafened));
+  const initialDeafenedRef = useRef<boolean>(Boolean(initialDeafened));
   const [selfSpeaking, setSelfSpeaking] = useState(false);
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
@@ -290,6 +332,7 @@ export function RoomView({
     peerId: string;
     stream: MediaStream;
   } | null>(null);
+  const [watchingRemoteVideo, setWatchingRemoteVideo] = useState(true);
 
   // Local sharing state (Screen Share or Local Video .mkv/.mp4)
   const [sharingMode, setSharingMode] = useState<null | 'screen' | 'video'>(null);
@@ -297,6 +340,8 @@ export function RoomView({
     resolution: '1080p',
     fps: 30,
   });
+  const streamSettingsRef = useRef<StreamSettings>(streamSettings);
+  streamSettingsRef.current = streamSettings;
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
   const [localVideoName, setLocalVideoName] = useState<string>('');
@@ -324,10 +369,18 @@ export function RoomView({
   const statsPrevRef = useRef<Map<string, StatsPrevSample>>(new Map());
   const toggleMuteRef = useRef<() => void>(() => {});
   const toggleDeafenRef = useRef<() => void>(() => {});
+  const mutedBeforeDeafenRef = useRef(false);
   const currentRoomIdRef = useRef<string>(roomId);
   const initialRoomNameRef = useRef<string | undefined>(initialRoomName);
   const passwordRef = useRef<string | undefined>(initialPassword);
   const onRoomMetaUpdatedRef = useRef(onRoomMetaUpdated);
+  const serverUserIdRef = useRef<string | undefined>(serverContext?.userId);
+  const avatarUrlRef = useRef<string | undefined>(avatarUrl);
+  avatarUrlRef.current = avatarUrl;
+
+  useEffect(() => {
+    serverUserIdRef.current = serverContext?.userId;
+  }, [serverContext?.userId]);
 
   useEffect(() => {
     onRoomMetaUpdatedRef.current = onRoomMetaUpdated;
@@ -368,25 +421,55 @@ export function RoomView({
     sfxEnabledRef.current = sfxEnabled;
   }, [sfxEnabled]);
 
+  const displayedMessages = serverContext ? serverContext.messages : messages;
+  const prevServerMsgCountRef = useRef<number>(serverContext?.messages.length ?? 0);
+
+  useEffect(() => {
+    if (!serverContext) return;
+    const len = serverContext.messages.length;
+    const prev = prevServerMsgCountRef.current;
+    prevServerMsgCountRef.current = len;
+    if (len === 0) {
+      setUnreadCount(0);
+    } else if (len > prev && !chatOpenRef.current) {
+      const last = serverContext.messages[len - 1];
+      if (last && last.senderId !== serverContext.userId) {
+        setUnreadCount((c) => c + (len - prev));
+        if (sfxEnabledRef.current) sfx.message();
+      }
+    }
+  }, [serverContext, serverContext?.messages]);
+
   useEffect(() => {
     if (chatOpen) {
       chatEndRef.current?.scrollIntoView({ behavior: fpsMode ? 'auto' : 'smooth' });
     }
-  }, [messages, chatOpen, fpsMode]);
+  }, [displayedMessages.length, chatOpen, fpsMode]);
 
-  const tuneVideoSender = async (pc: RTCPeerConnection, fps: 30 | 60) => {
+  const tuneVideoSender = async (
+    pc: RTCPeerConnection,
+    fps: 30 | 60,
+    resolution: '720p' | '1080p' = '1080p'
+  ) => {
     const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
     if (!sender || !sender.track) return;
     try {
       if ('contentHint' in sender.track) {
-        sender.track.contentHint = 'motion';
+        sender.track.contentHint = fps === 60 ? 'motion' : 'detail';
       }
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-      params.encodings[0].maxBitrate = fps === 60 ? 6_000_000 : 4_000_000;
+      const bitrateMap = {
+        '1080p-60': 6_000_000,
+        '1080p-30': 4_000_000,
+        '720p-60': 3_500_000,
+        '720p-30': 2_000_000,
+      } as const;
+      params.encodings[0].maxBitrate = bitrateMap[`${resolution}-${fps}`];
       params.encodings[0].maxFramerate = fps;
+      params.degradationPreference = 'maintain-resolution';
       await sender.setParameters(params);
     } catch {
       // Ignore if restricted
@@ -421,16 +504,25 @@ export function RoomView({
     };
 
     pc.ontrack = (event) => {
-      const [stream] = event.streams;
-      if (!stream) return;
+      const stream = event.streams?.[0] || new MediaStream([event.track]);
 
       if (event.track.kind === 'video') {
         setRemoteVideoStream({ peerId, stream });
+        setWatchingRemoteVideo(true);
         event.track.onended = () => {
           setRemoteVideoStream((curr) => (curr?.peerId === peerId ? null : curr));
         };
       } else if (event.track.kind === 'audio') {
-        setRemoteAudioStreams((prev) => ({ ...prev, [peerId]: stream }));
+        const streamKey = `${peerId}:${stream.id}`;
+        setRemoteAudioStreams((prev) => ({ ...prev, [streamKey]: stream }));
+        event.track.onended = () => {
+          setRemoteAudioStreams((prev) => {
+            if (!(streamKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[streamKey];
+            return next;
+          });
+        };
       }
     };
 
@@ -441,7 +533,12 @@ export function RoomView({
     };
 
     if (initiator) {
-      pc.createOffer()
+      tuneVideoSender(
+        pc,
+        streamSettingsRef.current.fps,
+        streamSettingsRef.current.resolution
+      )
+        .then(() => pc.createOffer())
         .then(async (offer) => {
           if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
           await pc.setLocalDescription(offer);
@@ -454,9 +551,10 @@ export function RoomView({
   }, []);
 
   const renegotiateAll = useCallback(async () => {
+    const { fps, resolution } = streamSettingsRef.current;
     for (const [peerId, pc] of peersRef.current.entries()) {
       try {
-        await tuneVideoSender(pc, streamSettings.fps);
+        await tuneVideoSender(pc, fps, resolution);
         const offer = await pc.createOffer();
         if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
         await pc.setLocalDescription(offer);
@@ -481,6 +579,10 @@ export function RoomView({
           return;
         }
         micSessionRef.current = session;
+        const initTrack = session.outputStream.getAudioTracks()[0];
+        if (initTrack) {
+          initTrack.enabled = !initialMutedRef.current && !initialDeafenedRef.current;
+        }
 
         let lastSpeaking = false;
         speakInterval = window.setInterval(() => {
@@ -530,10 +632,12 @@ export function RoomView({
         socket.emit('join-room', {
           roomId: currentRoomIdRef.current,
           userName,
+          userId: serverUserIdRef.current,
+          avatarUrl: avatarUrlRef.current,
           roomName: initialRoomNameRef.current,
           password: passwordRef.current,
-          muted: false,
-          deafened: false,
+          muted: initialMutedRef.current,
+          deafened: initialDeafenedRef.current,
         });
       });
 
@@ -620,7 +724,11 @@ export function RoomView({
         }
         setRemoteAudioStreams((prev) => {
           const next = { ...prev };
-          delete next[id];
+          for (const key of Object.keys(next)) {
+            if (key === id || key.startsWith(`${id}:`)) {
+              delete next[key];
+            }
+          }
           return next;
         });
         setRemoteVideoStream((curr) => (curr?.peerId === id ? null : curr));
@@ -632,6 +740,16 @@ export function RoomView({
         );
         if (!updated.sharing) {
           setRemoteVideoStream((curr) => (curr?.peerId === updated.id ? null : curr));
+        } else {
+          // If the remote peer started sharing and we don't receive the video track within 600ms, request a fresh offer
+          window.setTimeout(() => {
+            setRemoteVideoStream((curr) => {
+              if (!curr || curr.peerId !== updated.id) {
+                socket.emit('webrtc-request-renegotiate', { to: updated.id });
+              }
+              return curr;
+            });
+          }, 600);
         }
       });
 
@@ -673,6 +791,32 @@ export function RoomView({
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch {
           // Ignore early candidate
+        }
+      });
+
+      socket.on('webrtc-request-renegotiate', async ({ from }) => {
+        if (!from || !shareStreamRef.current) return;
+        const pc = createPeer(from, false);
+        const existingTrackIds = new Set(
+          pc.getSenders().map((s) => s.track?.id).filter(Boolean) as string[]
+        );
+        for (const track of shareStreamRef.current.getTracks()) {
+          if (!existingTrackIds.has(track.id)) {
+            pc.addTrack(track, shareStreamRef.current);
+          }
+        }
+        try {
+          await tuneVideoSender(
+            pc,
+            streamSettingsRef.current.fps,
+            streamSettingsRef.current.resolution
+          );
+          const offer = await pc.createOffer();
+          if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+          await pc.setLocalDescription(offer);
+          socket.emit('webrtc-offer', { to: from, offer });
+        } catch {
+          // Ignore glare
         }
       });
 
@@ -729,32 +873,54 @@ export function RoomView({
   };
 
   const toggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const nextMuted = !prev;
-      const track = micSessionRef.current?.outputStream.getAudioTracks()[0];
-      if (track) track.enabled = !nextMuted && !deafened;
-      socketRef.current?.emit('update-status', { muted: nextMuted });
-      if (sfxEnabledRef.current) {
-        if (nextMuted) sfx.mute();
-        else sfx.unmute();
-      }
-      return nextMuted;
+    const nextMuted = !muted;
+    const nextDeafened = nextMuted ? deafened : false;
+    if (deafened && !nextMuted) {
+      setDeafened(false);
+    }
+    setMuted(nextMuted);
+
+    const track = micSessionRef.current?.outputStream.getAudioTracks()[0];
+    if (track) track.enabled = !nextMuted && !nextDeafened;
+
+    socketRef.current?.emit('update-status', {
+      muted: nextMuted,
+      ...(deafened && !nextMuted ? { deafened: false } : {}),
     });
-  }, [deafened]);
+
+    if (sfxEnabledRef.current) {
+      if (nextMuted) sfx.mute();
+      else sfx.unmute();
+    }
+  }, [muted, deafened]);
 
   const toggleDeafen = useCallback(() => {
-    setDeafened((prev) => {
-      const nextDeafened = !prev;
-      const track = micSessionRef.current?.outputStream.getAudioTracks()[0];
-      if (track) track.enabled = !muted && !nextDeafened;
-      socketRef.current?.emit('update-status', { deafened: nextDeafened });
-      if (sfxEnabledRef.current) {
-        if (nextDeafened) sfx.mute();
-        else sfx.unmute();
-      }
-      return nextDeafened;
+    const nextDeafened = !deafened;
+    let nextMuted = muted;
+
+    if (nextDeafened) {
+      mutedBeforeDeafenRef.current = muted;
+      nextMuted = true;
+    } else {
+      nextMuted = mutedBeforeDeafenRef.current;
+    }
+
+    setDeafened(nextDeafened);
+    setMuted(nextMuted);
+
+    const track = micSessionRef.current?.outputStream.getAudioTracks()[0];
+    if (track) track.enabled = !nextMuted && !nextDeafened;
+
+    socketRef.current?.emit('update-status', {
+      deafened: nextDeafened,
+      muted: nextMuted,
     });
-  }, [muted]);
+
+    if (sfxEnabledRef.current) {
+      if (nextDeafened) sfx.mute();
+      else sfx.unmute();
+    }
+  }, [muted, deafened]);
 
   useEffect(() => {
     toggleMuteRef.current = toggleMute;
@@ -903,36 +1069,62 @@ export function RoomView({
   const broadcastShareStream = async (stream: MediaStream, mode: 'screen' | 'video') => {
     shareStreamRef.current = stream;
     for (const pc of peersRef.current.values()) {
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      const existingTrackIds = new Set(
+        pc.getSenders().map((s) => s.track?.id).filter(Boolean) as string[]
+      );
+      stream.getTracks().forEach((track) => {
+        if (!existingTrackIds.has(track.id)) {
+          pc.addTrack(track, stream);
+        }
+      });
     }
     setSharingMode(mode);
     socketRef.current?.emit('update-status', { sharing: mode });
     await renegotiateAll();
   };
 
-  const startScreenShare = async () => {
+  const startScreenShare = async (config?: ScreenShareConfig) => {
     setShowQualityMenu(false);
     if (sharingMode) await stopSharing();
 
-    const height = streamSettings.resolution === '1080p' ? 1080 : 720;
-    const width = streamSettings.resolution === '1080p' ? 1920 : 1280;
+    const activeResolution = config?.resolution ?? streamSettings.resolution;
+    const activeFps = config?.fps ?? streamSettings.fps;
+    const activeSurface = config?.surface ?? 'monitor';
+    const shareAudio = config?.shareAudio ?? true;
+
+    setStreamSettings({ resolution: activeResolution, fps: activeFps });
+    streamSettingsRef.current = { resolution: activeResolution, fps: activeFps };
+
+    const height = activeResolution === '1080p' ? 1080 : 720;
+    const width = activeResolution === '1080p' ? 1920 : 1280;
 
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
           width: { ideal: width },
           height: { ideal: height },
-          frameRate: { ideal: streamSettings.fps, max: streamSettings.fps },
-        },
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        } as MediaTrackConstraints,
+          frameRate: { ideal: activeFps, max: activeFps },
+          displaySurface: activeSurface,
+        } as MediaTrackConstraints & { displaySurface?: string },
+        audio: shareAudio
+          ? ({
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+              systemAudio: 'include',
+            } as MediaTrackConstraints & { systemAudio?: string })
+          : false,
       });
 
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
+        await videoTrack
+          .applyConstraints({
+            width: { ideal: width },
+            height: { ideal: height },
+            frameRate: { ideal: activeFps, max: activeFps },
+          })
+          .catch(() => {});
         videoTrack.onended = () => {
           stopSharing();
         };
@@ -951,10 +1143,14 @@ export function RoomView({
   }, [sharingMode]);
 
   useEffect(() => {
-    if (remoteVideoRef.current && remoteVideoStream) {
-      remoteVideoRef.current.srcObject = remoteVideoStream.stream;
+    const el = remoteVideoRef.current;
+    if (el && remoteVideoStream && watchingRemoteVideo) {
+      if (el.srcObject !== remoteVideoStream.stream) {
+        el.srcObject = remoteVideoStream.stream;
+      }
+      el.play().catch(() => {});
     }
-  }, [remoteVideoStream]);
+  }, [remoteVideoStream, watchingRemoteVideo]);
 
   const handleLocalFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -997,12 +1193,17 @@ export function RoomView({
     e.preventDefault();
     const text = chatInput.trim();
     if (!text) return;
-    socketRef.current?.emit('chat-message', { text });
+    if (serverContext) {
+      serverContext.onSendMessage(text);
+    } else {
+      socketRef.current?.emit('chat-message', { text });
+    }
     setChatInput('');
   };
 
   const handleCopyCode = () => {
-    navigator.clipboard?.writeText(currentRoomId);
+    const textToCopy = serverContext ? serverContext.inviteLink : currentRoomId;
+    navigator.clipboard?.writeText(textToCopy);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -1015,6 +1216,7 @@ export function RoomView({
     socketRef.current?.emit('join-room', {
       roomId: authPrompt.roomId,
       userName,
+      userId: serverUserIdRef.current,
       roomName: initialRoomNameRef.current,
       password: pwd,
       muted,
@@ -1076,12 +1278,36 @@ export function RoomView({
     });
   };
 
-  const handleLeaveCall = () => {
+  const handleLeaveCall = useCallback(() => {
     if (sfxEnabledRef.current) sfx.leave();
     onLeave();
-  };
+  }, [onLeave]);
 
-  const hasActiveStage = sharingMode !== null || remoteVideoStream !== null;
+  useEffect(() => {
+    onVoiceStateChange?.({ muted, deafened, sharing: sharingMode });
+  }, [muted, deafened, sharingMode, onVoiceStateChange]);
+
+  useEffect(() => {
+    if (!voiceControlsRef) return;
+    voiceControlsRef.current = {
+      toggleMute: () => toggleMuteRef.current(),
+      toggleDeafen: () => toggleDeafenRef.current(),
+      toggleScreenShare: () => {
+        if (sharingMode === 'screen') {
+          stopSharing();
+        } else {
+          setShowQualityMenu(true);
+        }
+      },
+      leave: handleLeaveCall,
+    };
+    return () => {
+      voiceControlsRef.current = null;
+    };
+  });
+
+  const showRemoteStage = Boolean(remoteVideoStream && watchingRemoteVideo);
+  const hasActiveStage = sharingMode !== null || showRemoteStage;
   const pingColor =
     pingMs === null
       ? 'bg-zinc-500'
@@ -1089,12 +1315,12 @@ export function RoomView({
       ? 'bg-emerald-500'
       : pingMs < 130
       ? 'bg-amber-400'
-      : 'bg-rose-500';
+      : 'bg-[#FF3B30]';
 
   const totalCount = participants.length + 1;
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-black text-zinc-100 select-none">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--kave-bg)] text-[var(--kave-text)] select-none">
       {/* Hidden File Inputs */}
       <input
         ref={fileInputRef}
@@ -1112,13 +1338,14 @@ export function RoomView({
       />
 
       {/* Remote Audio Players */}
-      {Object.entries(remoteAudioStreams).map(([peerId, stream]) => {
+      {Object.entries(remoteAudioStreams).map(([streamKey, stream]) => {
+        const peerId = streamKey.split(':')[0];
         const peer = participants.find((p) => p.id === peerId);
         const volKey = peer ? volStorageKey(peer.name) : peerId;
         const vol = volumes[volKey] ?? volumes[peerId] ?? 100;
         return (
           <RemoteAudio
-            key={peerId}
+            key={streamKey}
             stream={stream}
             volume={vol}
             deafened={deafened}
@@ -1128,23 +1355,36 @@ export function RoomView({
       })}
 
       {/* Slim OLED Top Header */}
-      <header className="relative flex h-13 shrink-0 items-center justify-between border-b border-[var(--kave-border-subtle)] bg-[var(--kave-sidebar)] px-4">
-        <div className="flex items-center gap-3">
-          <KaveWordmark size="sm" />
+      <header className="relative flex h-13 shrink-0 items-center justify-between border-b border-[var(--kave-border-subtle)] bg-[var(--kave-sidebar)] px-3 sm:px-4">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          {onOpenMobileNav && (
+            <button
+              type="button"
+              onClick={onOpenMobileNav}
+              title="Abrir navegação"
+              className="flex md:hidden h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--kave-muted)] hover:bg-white/[0.06] hover:text-white transition-colors cursor-pointer"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+          )}
+          {!serverContext && (
+            <>
+              <KaveWordmark size="sm" />
+              <div className="h-4 w-px bg-white/[0.08]" />
+            </>
+          )}
 
-          <div className="h-4 w-px bg-white/[0.08]" />
-
-          {/* Room Name + Lock + Code Copy Pill */}
+          {/* Room Name + Lock + Code/Invite Copy Pill */}
           <div className="flex items-center gap-2 min-w-0">
             <span
-              className="max-w-[160px] truncate text-xs font-semibold text-[var(--kave-text)]"
-              title={roomName}
+              className="max-w-[200px] truncate text-xs font-semibold text-[var(--kave-text)]"
+              title={serverContext ? `${serverContext.serverName} • ${serverContext.voiceChannelName}` : roomName}
             >
-              {roomName}
+              {serverContext ? serverContext.voiceChannelName : roomName}
             </span>
             {hasPassword && (
               <span
-                title="Sala protegida por senha"
+                title="Protegido por senha"
                 className="flex items-center text-[var(--kave-secondary)]"
               >
                 <Lock className="h-3.5 w-3.5" />
@@ -1152,17 +1392,17 @@ export function RoomView({
             )}
             <button
               onClick={handleCopyCode}
-              className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-black px-2.5 py-1 text-xs font-mono text-zinc-200 hover:border-white/[0.18] transition-colors cursor-pointer shrink-0"
-              title="Copiar código da sala"
+              className="flex items-center gap-2 rounded-lg border border-[var(--kave-border-subtle)] bg-[var(--kave-bg)] px-2.5 py-1 text-xs font-mono text-[var(--kave-text)] hover:border-[var(--kave-border)] transition-colors cursor-pointer shrink-0"
+              title={serverContext ? 'Copiar link de convite do servidor' : 'Copiar código da sala'}
             >
-              <span>{currentRoomId}</span>
+              <span>{serverContext ? 'Convite' : currentRoomId}</span>
               {copied ? (
                 <Check className="h-3.5 w-3.5 text-emerald-400" />
               ) : (
                 <Copy className="h-3.5 w-3.5 text-zinc-500" />
               )}
             </button>
-            {hostId && hostId === selfId && (
+            {!serverContext && hostId && hostId === selfId && (
               <button
                 type="button"
                 onClick={openEditRoomModal}
@@ -1181,17 +1421,15 @@ export function RoomView({
               onClick={() => setShowStats((v) => !v)}
               className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors cursor-pointer ${
                 showStats
-                  ? 'border-indigo-500/40 bg-indigo-500/10'
-                  : 'border-transparent hover:border-white/[0.08] hover:bg-white/[0.03]'
+                  ? 'border-[var(--kave-border)] bg-[var(--kave-surface)]'
+                  : 'border-transparent hover:border-[var(--kave-border-subtle)] hover:bg-[var(--kave-surface)]'
               }`}
               title="Abrir monitor de conexão e WebRTC"
             >
               <span className={`h-2 w-2 rounded-full ${connected ? pingColor : 'bg-amber-500'}`} />
-              <span className={connected ? 'text-emerald-400 font-medium' : 'text-zinc-400'}>
-                {connected ? 'Voz Conectada' : 'Conectando...'}
-              </span>
-              {pingMs !== null && (
-                <span className="font-mono text-zinc-500">• {pingMs}ms</span>
+              {!connected && <span className="text-zinc-400">Conectando...</span>}
+              {connected && pingMs !== null && (
+                <span className="font-mono text-[var(--kave-muted)]">{pingMs}ms</span>
               )}
               <Activity className="h-3 w-3 text-zinc-500 ml-0.5" />
             </button>
@@ -1304,18 +1542,17 @@ export function RoomView({
           {hasActiveStage && (
             <div className="absolute top-4 left-4 z-20 flex flex-col gap-2">
               <div className="flex items-center gap-2.5 rounded-full border border-white/[0.1] bg-black/85 py-1.5 pl-1.5 pr-3">
-                <div
-                  className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold uppercase ${getAvatarStyle(
-                    userName
-                  )} ${selfSpeaking && !muted ? 'ring-2 ring-emerald-400' : ''}`}
-                >
-                  {(userName || 'K')[0]}
-                </div>
+                <UserAvatar
+                  name={userName}
+                  avatarUrl={avatarUrl}
+                  sizeClass="h-7 w-7 text-xs"
+                  className={selfSpeaking && !muted ? 'ring-2 ring-emerald-400' : ''}
+                />
                 <span className="max-w-[110px] truncate text-xs font-medium text-zinc-100">
                   {userName} <span className="text-zinc-500">(você)</span>
                 </span>
-                {muted && <MicOff className="h-3.5 w-3.5 text-rose-400" />}
-                {deafened && <HeadphoneOff className="h-3.5 w-3.5 text-rose-400" />}
+                {muted && <MicOff className="h-3.5 w-3.5 text-[#FF3B30]" />}
+                {deafened && <HeadphoneOff className="h-3.5 w-3.5 text-[#FF3B30]" />}
               </div>
 
               {participants.map((p) => {
@@ -1329,18 +1566,17 @@ export function RoomView({
                       className="flex items-center gap-2.5 rounded-full border border-white/[0.1] bg-black/85 py-1.5 pl-1.5 pr-3 hover:border-white/[0.2] transition-colors cursor-pointer"
                       title="Ajustar volume (0%–200%)"
                     >
-                      <div
-                        className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold uppercase ${getAvatarStyle(
-                          p.name
-                        )} ${p.speaking && !p.muted ? 'ring-2 ring-emerald-400' : ''}`}
-                      >
-                        {(p.name || 'A')[0]}
-                      </div>
+                      <UserAvatar
+                        name={p.name}
+                        avatarUrl={p.avatarUrl}
+                        sizeClass="h-7 w-7 text-xs"
+                        className={p.speaking && !p.muted ? 'ring-2 ring-emerald-400' : ''}
+                      />
                       <span className="max-w-[110px] truncate text-xs font-medium text-zinc-100">
                         {p.name}
                       </span>
-                      {p.muted && <MicOff className="h-3.5 w-3.5 text-rose-400" />}
-                      {p.deafened && <HeadphoneOff className="h-3.5 w-3.5 text-rose-400" />}
+                      {p.muted && <MicOff className="h-3.5 w-3.5 text-[#FF3B30]" />}
+                      {p.deafened && <HeadphoneOff className="h-3.5 w-3.5 text-[#FF3B30]" />}
                       <Volume2 className="h-3 w-3 text-zinc-500" />
                     </button>
 
@@ -1415,15 +1651,31 @@ export function RoomView({
                   </button>
                 </div>
               </div>
-            ) : remoteVideoStream ? (
+            ) : showRemoteStage && remoteVideoStream ? (
               <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-black">
                 <video
-                  ref={remoteVideoRef}
+                  ref={(el) => {
+                    remoteVideoRef.current = el;
+                    if (el && el.srcObject !== remoteVideoStream.stream) {
+                      el.srcObject = remoteVideoStream.stream;
+                      el.play().catch(() => {});
+                    }
+                  }}
                   autoPlay
                   playsInline
+                  muted
                   controls
                   className="h-full w-full object-contain"
                 />
+                <button
+                  type="button"
+                  onClick={() => setWatchingRemoteVideo(false)}
+                  className="absolute top-3 left-3 z-20 flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-black/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-[#ef4444] hover:border-transparent transition-colors cursor-pointer"
+                  title="Ocultar compartilhamento de tela"
+                >
+                  <EyeOff className="h-3.5 w-3.5" />
+                  Parar de ver
+                </button>
                 {connStats?.videoInbound && connStats.videoInbound.height > 0 && (
                   <div className="pointer-events-none absolute top-3 right-3 rounded-full border border-white/[0.1] bg-black/80 px-3 py-1 font-mono text-[11px] text-zinc-300">
                     {connStats.videoInbound.height}p • {connStats.videoInbound.fps}fps •{' '}
@@ -1445,41 +1697,26 @@ export function RoomView({
                 >
                   {/* Self Card */}
                   <div
-                    className={`relative flex flex-col items-center justify-center rounded-2xl border bg-[#09090c] p-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ${
+                    className={`relative flex flex-col items-center justify-center rounded-2xl border bg-[var(--kave-surface)] p-7 ${
                       selfSpeaking && !muted
-                        ? 'border-emerald-500/70'
-                        : 'border-white/[0.08]'
+                        ? 'border-[#23a55a]'
+                        : 'border-[var(--kave-border-subtle)]'
                     }`}
                   >
-                    <div
-                      className={`mb-4 flex h-18 w-18 items-center justify-center rounded-full border text-xl font-bold uppercase ${getAvatarStyle(
-                        userName
-                      )} ${
+                    <UserAvatar
+                      name={userName}
+                      avatarUrl={avatarUrl}
+                      sizeClass="h-18 w-18 text-xl"
+                      className={`mb-4 ${
                         selfSpeaking && !muted
-                          ? 'ring-2 ring-emerald-400 ring-offset-4 ring-offset-[#09090c]'
+                          ? 'ring-2 ring-emerald-400 ring-offset-4 ring-offset-[var(--kave-surface)]'
                           : ''
                       }`}
-                    >
-                      {(userName || 'K')[0]}
-                    </div>
+                    />
                     <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
                       <span className="truncate max-w-[160px]">{userName}</span>
-                      <span className="text-xs font-normal text-zinc-500">(você)</span>
-                    </div>
-                    <div className="mt-2 flex items-center gap-2 text-xs text-zinc-500">
-                      {muted ? (
-                        <span className="flex items-center gap-1 text-rose-400">
-                          <MicOff className="h-3.5 w-3.5" /> Mutado
-                        </span>
-                      ) : deafened ? (
-                        <span className="flex items-center gap-1 text-rose-400">
-                          <HeadphoneOff className="h-3.5 w-3.5" /> Áudio desligado
-                        </span>
-                      ) : selfSpeaking ? (
-                        <span className="text-emerald-400 font-medium">Falando</span>
-                      ) : (
-                        <span>Na call</span>
-                      )}
+                      {muted && <MicOff className="h-3.5 w-3.5 shrink-0 text-[#FF3B30]" />}
+                      {deafened && <HeadphoneOff className="h-3.5 w-3.5 shrink-0 text-[#FF3B30]" />}
                     </div>
                   </div>
 
@@ -1490,44 +1727,50 @@ export function RoomView({
                     return (
                       <div
                         key={p.id}
-                        className={`relative flex flex-col items-center justify-center rounded-2xl border bg-[#09090c] p-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] ${
+                        className={`relative flex flex-col items-center justify-center rounded-2xl border bg-[var(--kave-surface)] p-7 ${
                           p.speaking && !p.muted
-                            ? 'border-emerald-500/70'
-                            : 'border-white/[0.08]'
+                            ? 'border-[#23a55a]'
+                            : 'border-[var(--kave-border-subtle)]'
                         }`}
                       >
-                        <div
-                          className={`mb-4 flex h-18 w-18 items-center justify-center rounded-full border text-xl font-bold uppercase ${getAvatarStyle(
-                            p.name
-                          )} ${
+                        <UserAvatar
+                          name={p.name}
+                          avatarUrl={p.avatarUrl}
+                          sizeClass="h-18 w-18 text-xl"
+                          className={`mb-4 ${
                             p.speaking && !p.muted
-                              ? 'ring-2 ring-emerald-400 ring-offset-4 ring-offset-[#09090c]'
+                              ? 'ring-2 ring-emerald-400 ring-offset-4 ring-offset-[var(--kave-surface)]'
                               : ''
                           }`}
-                        >
-                          {(p.name || 'A')[0]}
-                        </div>
-                        <div className="truncate max-w-[180px] text-sm font-semibold text-white">
-                          {p.name}
-                        </div>
-                        <div className="mt-1.5 flex items-center gap-2 text-xs text-zinc-500">
-                          {p.muted ? (
-                            <span className="flex items-center gap-1 text-rose-400">
-                              <MicOff className="h-3.5 w-3.5" /> Mutado
-                            </span>
-                          ) : p.deafened ? (
-                            <span className="flex items-center gap-1 text-rose-400">
-                              <HeadphoneOff className="h-3.5 w-3.5" /> Áudio desligado
-                            </span>
-                          ) : p.speaking ? (
-                            <span className="text-emerald-400 font-medium">Falando</span>
-                          ) : (
-                            <span>Na call</span>
+                        />
+                        <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
+                          <span className="truncate max-w-[160px]">{p.name}</span>
+                          {p.muted && <MicOff className="h-3.5 w-3.5 shrink-0 text-[#FF3B30]" />}
+                          {p.deafened && (
+                            <HeadphoneOff className="h-3.5 w-3.5 shrink-0 text-[#FF3B30]" />
                           )}
                         </div>
 
+                        {(p.sharing || remoteVideoStream?.peerId === p.id) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWatchingRemoteVideo(true);
+                              if (remoteVideoStream?.peerId !== p.id) {
+                                socketRef.current?.emit('webrtc-request-renegotiate', {
+                                  to: p.id,
+                                });
+                              }
+                            }}
+                            className="mt-2.5 flex items-center gap-1.5 rounded-full bg-[#10b981]/15 px-3 py-1 text-[11px] font-semibold text-[#10b981] hover:bg-[#10b981] hover:text-black transition-colors cursor-pointer"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Ver transmissão
+                          </button>
+                        )}
+
                         {/* Individual Volume Slider (0% - 200% boost) */}
-                        <div className="mt-4 flex w-full max-w-[190px] items-center gap-2 rounded-lg bg-black/70 px-2.5 py-1.5 border border-white/[0.06]">
+                        <div className="mt-4 flex w-full max-w-[190px] items-center gap-2 rounded-lg bg-[var(--kave-bg)] px-2.5 py-1.5 border border-[var(--kave-border-subtle)]">
                           <Volume2 className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
                           <input
                             type="range"
@@ -1555,7 +1798,7 @@ export function RoomView({
                   })}
                 </div>
 
-                {participants.length === 0 && (
+                {participants.length === 0 && !serverContext && (
                   <p className="text-xs text-zinc-500">
                     Envie o código <span className="font-mono text-zinc-300">{roomId}</span> para seus amigos entrarem na sala.
                   </p>
@@ -1662,48 +1905,12 @@ export function RoomView({
               </div>
             )}
 
-            {showQualityMenu && (
-              <div className="mb-2.5 flex items-center justify-center gap-3 rounded-2xl border border-white/[0.1] bg-[#0a0a0d] px-4 py-2.5 shadow-2xl">
-                <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                  <span>Resolução:</span>
-                  {(['720p', '1080p'] as const).map((res) => (
-                    <button
-                      key={res}
-                      onClick={() => setStreamSettings((s) => ({ ...s, resolution: res }))}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer ${
-                        streamSettings.resolution === res
-                          ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
-                          : 'bg-black text-zinc-400 border border-white/[0.08]'
-                      }`}
-                    >
-                      {res}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                  <span>FPS:</span>
-                  {([30, 60] as const).map((fps) => (
-                    <button
-                      key={fps}
-                      onClick={() => setStreamSettings((s) => ({ ...s, fps }))}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer ${
-                        streamSettings.fps === fps
-                          ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
-                          : 'bg-black text-zinc-400 border border-white/[0.08]'
-                      }`}
-                    >
-                      {fps}fps
-                    </button>
-                  ))}
-                </div>
-                <button
-                  onClick={startScreenShare}
-                  className="rounded-lg bg-amber-500 px-3.5 py-1 text-xs font-semibold text-black hover:bg-amber-400 cursor-pointer"
-                >
-                  Transmitir
-                </button>
-              </div>
-            )}
+            <ScreenShareModal
+              isOpen={showQualityMenu}
+              initialSettings={streamSettings}
+              onClose={() => setShowQualityMenu(false)}
+              onStartShare={(cfg) => startScreenShare(cfg)}
+            />
 
             {pttEnabled && (
               <div className="mb-2 flex justify-center">
@@ -1721,7 +1928,7 @@ export function RoomView({
               </div>
             )}
 
-            <div className="flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-[#09090c]/95 px-3 py-2 shadow-2xl">
+            <div className="flex items-center gap-1.5 max-w-[calc(100vw-1rem)] overflow-x-auto no-scrollbar rounded-full border border-[var(--kave-border)] bg-[var(--kave-surface)] px-2.5 sm:px-3 py-2 shadow-xl">
               {/* Mic (M / Ctrl+Shift+M) */}
               <button
                 onClick={toggleMute}
@@ -1732,8 +1939,8 @@ export function RoomView({
                 }
                 className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   muted
-                    ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
-                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                    ? 'bg-[#FF3B30] text-white hover:bg-[#E02E24]'
+                    : 'bg-[var(--kave-surface-hover)] text-[var(--kave-text)] hover:bg-[#343844]'
                 }`}
               >
                 {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
@@ -1749,8 +1956,8 @@ export function RoomView({
                 }
                 className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   deafened
-                    ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
-                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                    ? 'bg-[#FF3B30] text-white hover:bg-[#E02E24]'
+                    : 'bg-[var(--kave-surface-hover)] text-[var(--kave-text)] hover:bg-[#343844]'
                 }`}
               >
                 {deafened ? <HeadphoneOff className="h-4 w-4" /> : <Headphones className="h-4 w-4" />}
@@ -1765,24 +1972,24 @@ export function RoomView({
                 title="Noise Gate & Push-to-Talk"
                 className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   showAudioMenu || pttEnabled || noiseGate > 0
-                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
-                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                    ? 'bg-[#2b3058] text-[#c7d2fe] border border-[#43497a]'
+                    : 'bg-[var(--kave-surface-hover)] text-[var(--kave-text)] hover:bg-[#343844]'
                 }`}
               >
                 <SlidersHorizontal className="h-4 w-4" />
               </button>
 
-              <div className="mx-1 h-5 w-px bg-white/[0.08]" />
+              <div className="mx-1 h-5 w-px bg-[var(--kave-border-subtle)]" />
 
               {/* Input Profile Quick Switch */}
-              <div className="flex items-center rounded-full bg-black p-0.5 border border-white/[0.08]">
+              <div className="flex items-center rounded-full bg-[var(--kave-bg)] p-0.5 border border-[var(--kave-border-subtle)]">
                 <button
                   onClick={() => handleSwitchInputProfile('voice-isolation')}
                   title="Isolamento de Voz"
                   className={`flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     inputProfile === 'voice-isolation'
-                      ? 'bg-indigo-500/25 text-indigo-200'
-                      : 'text-zinc-500 hover:text-zinc-300'
+                      ? 'bg-[#2b3058] text-[#c7d2fe]'
+                      : 'text-[var(--kave-muted)] hover:text-[var(--kave-text)]'
                   }`}
                 >
                   <Sparkles className="h-3 w-3 text-amber-400" />
@@ -1793,22 +2000,22 @@ export function RoomView({
                   title="Normal"
                   className={`rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     inputProfile === 'normal'
-                      ? 'bg-white/[0.1] text-white'
-                      : 'text-zinc-500 hover:text-zinc-300'
+                      ? 'bg-[var(--kave-surface-hover)] text-white'
+                      : 'text-[var(--kave-muted)] hover:text-[var(--kave-text)]'
                   }`}
                 >
                   Normal
                 </button>
               </div>
 
-              <div className="mx-1 h-5 w-px bg-white/[0.08]" />
+              <div className="mx-1 h-5 w-px bg-[var(--kave-border-subtle)]" />
 
               {/* Screen Share */}
               {sharingMode === 'screen' ? (
                 <button
                   onClick={stopSharing}
                   title="Parar transmissão"
-                  className="flex h-10 items-center gap-1.5 rounded-full bg-amber-500/20 px-3.5 text-xs font-medium text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 transition-colors cursor-pointer"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-[#3d2e18] px-3.5 text-xs font-medium text-[#fde68a] border border-[#6e5225] hover:bg-[#4d3a1f] transition-colors cursor-pointer"
                 >
                   <MonitorOff className="h-4 w-4" />
                   Parar
@@ -1817,7 +2024,7 @@ export function RoomView({
                 <button
                   onClick={() => setShowQualityMenu((v) => !v)}
                   title="Compartilhar Tela"
-                  className="flex h-10 items-center gap-1.5 rounded-full bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.13] transition-colors cursor-pointer"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-[var(--kave-surface-hover)] px-3.5 text-xs font-medium text-[var(--kave-text)] hover:bg-[#343844] transition-colors cursor-pointer"
                 >
                   <MonitorUp className="h-4 w-4 text-amber-400" />
                   Tela
@@ -1829,7 +2036,7 @@ export function RoomView({
                 <button
                   onClick={stopSharing}
                   title="Fechar vídeo"
-                  className="flex h-10 items-center gap-1.5 rounded-full bg-indigo-500/20 px-3.5 text-xs font-medium text-indigo-200 border border-indigo-500/40 hover:bg-indigo-500/30 transition-colors cursor-pointer"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-[#2b3058] px-3.5 text-xs font-medium text-[#c7d2fe] border border-[#43497a] hover:bg-[#343a6b] transition-colors cursor-pointer"
                 >
                   <Film className="h-4 w-4" />
                   Fechar
@@ -1838,7 +2045,7 @@ export function RoomView({
                 <button
                   onClick={() => fileInputRef.current?.click()}
                   title="Abrir vídeo do computador (.mkv, .mp4)"
-                  className="flex h-10 items-center gap-1.5 rounded-full bg-white/[0.07] px-3.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.13] transition-colors cursor-pointer"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-[var(--kave-surface-hover)] px-3.5 text-xs font-medium text-[var(--kave-text)] hover:bg-[#343844] transition-colors cursor-pointer"
                 >
                   <Film className="h-4 w-4 text-indigo-400" />
                   Vídeo
@@ -1851,8 +2058,8 @@ export function RoomView({
                 title="Chat da sala (C)"
                 className={`relative flex h-10 w-10 items-center justify-center rounded-full transition-colors cursor-pointer ${
                   chatOpen
-                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
-                    : 'bg-white/[0.07] text-zinc-100 hover:bg-white/[0.13]'
+                    ? 'bg-[#2b3058] text-[#c7d2fe] border border-[#43497a]'
+                    : 'bg-[var(--kave-surface-hover)] text-[var(--kave-text)] hover:bg-[#343844]'
                 }`}
               >
                 <MessageSquare className="h-4 w-4" />
@@ -1869,7 +2076,7 @@ export function RoomView({
               <button
                 onClick={handleLeaveCall}
                 title="Sair da sala"
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-500 transition-colors cursor-pointer"
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-[#FF3B30] text-white hover:bg-[#E02E24] transition-colors cursor-pointer"
               >
                 <PhoneOff className="h-4 w-4" />
               </button>
@@ -1881,9 +2088,16 @@ export function RoomView({
         {chatOpen && (
           <aside className="flex w-80 shrink-0 flex-col border-l border-white/[0.07] bg-[#060608]">
             <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
-                Chat da Sala
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                  <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+                  {serverContext ? `#${serverContext.textChannelName}` : 'Chat da Sala'}
+                </div>
+                {serverContext && (
+                  <p className="mt-0.5 text-[10px] text-zinc-500">
+                    Apagado quando todos saírem da voz
+                  </p>
+                )}
               </div>
               <button
                 onClick={() => setChatOpen(false)}
@@ -1895,13 +2109,15 @@ export function RoomView({
             </div>
 
             <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 select-text">
-              {messages.length === 0 ? (
+              {displayedMessages.length === 0 ? (
                 <p className="py-8 text-center text-xs text-zinc-600">
                   Nenhuma mensagem ainda.
                 </p>
               ) : (
-                messages.map((msg) => {
-                  const isSelf = msg.senderId === selfId;
+                displayedMessages.map((msg) => {
+                  const isSelf =
+                    msg.senderId === selfId ||
+                    Boolean(serverContext && msg.senderId === serverContext.userId);
                   return (
                     <div key={msg.id} className="flex flex-col gap-0.5">
                       <div className="flex items-baseline gap-2">
@@ -1936,7 +2152,7 @@ export function RoomView({
                 onChange={(e) => setChatInput(e.target.value)}
                 placeholder="Enviar mensagem..."
                 maxLength={500}
-                className="flex-1 rounded-xl border border-white/[0.08] bg-black px-3 py-2 text-xs text-white placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+                className="flex-1 rounded-[3px] border border-white/[0.08] bg-black px-3 py-2 text-xs text-white placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
               />
               <button
                 type="submit"
@@ -1952,7 +2168,7 @@ export function RoomView({
 
       {/* Password Prompt Overlay for Protected Rooms */}
       {authPrompt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#090a0c]/95 p-4">
           <div className="w-full max-w-sm rounded-2xl border border-[var(--kave-border)] bg-[var(--kave-surface)] p-6 shadow-2xl">
             <div className="mb-4 flex flex-col items-center text-center">
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--kave-primary-border)] bg-[var(--kave-primary-soft)] text-[var(--kave-primary)]">
@@ -2021,7 +2237,7 @@ export function RoomView({
       {/* Host Room Edit Modal */}
       {showEditRoomModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#090a0c]/90 p-4"
           onClick={() => setShowEditRoomModal(false)}
         >
           <div

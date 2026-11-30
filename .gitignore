@@ -16,6 +16,9 @@ client/src-tauri/target/
 .env.*.local
 !.env.example
 
+# Dados locais em runtime
+server/data/
+
 # Logs
 logs/
 *.log
