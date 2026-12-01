@@ -1548,19 +1548,22 @@ export function RoomView({
 
   // Bind Tauri System Tray actions & Global Shortcuts (Ctrl+Shift+M / Ctrl+Shift+D)
   useEffect(() => {
-    let disposed = false;
+    const controller = new AbortController();
     let cleanup: (() => void) | null = null;
 
-    bindTauriCallControls({
-      onToggleMute: () => toggleMuteRef.current(),
-      onToggleDeafen: () => toggleDeafenRef.current(),
-    }).then((fn) => {
-      if (disposed) fn();
+    bindTauriCallControls(
+      {
+        onToggleMute: () => toggleMuteRef.current(),
+        onToggleDeafen: () => toggleDeafenRef.current(),
+      },
+      controller.signal
+    ).then((fn) => {
+      if (controller.signal.aborted) fn();
       else cleanup = fn;
     });
 
     return () => {
-      disposed = true;
+      controller.abort();
       cleanup?.();
     };
   }, []);
