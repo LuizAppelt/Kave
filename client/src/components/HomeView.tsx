@@ -140,7 +140,7 @@ export function HomeView({
               <span>Amigos</span>
             </span>
             {friendRequests.length > 0 && (
-              <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[10px] font-bold text-white">
+              <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[10px] font-bold text-[var(--kave-primary-fg)]">
                 {friendRequests.length}
               </span>
             )}
@@ -222,7 +222,7 @@ export function HomeView({
                         )}
                       </div>
                       {conv.unread > 0 && (
-                        <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[var(--kave-primary)] px-1.5 text-[10px] font-bold text-white">
+                        <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-[var(--kave-primary)] px-1.5 text-[10px] font-bold text-[var(--kave-primary-fg)]">
                           {conv.unread > 99 ? '99+' : conv.unread}
                         </span>
                       )}
@@ -356,7 +356,7 @@ export function HomeView({
                   >
                     <span>Pendentes</span>
                     {friendRequests.length > 0 && (
-                      <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[10px] font-bold text-white">
+                      <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[10px] font-bold text-[var(--kave-primary-fg)]">
                         {friendRequests.length}
                       </span>
                     )}
@@ -367,7 +367,7 @@ export function HomeView({
               <button
                 type="button"
                 onClick={() => setShowFriendsModal(true)}
-                className="flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--kave-primary)] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
+                className="flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--kave-primary)] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
               >
                 <UserPlus className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Adicionar Amigo</span>

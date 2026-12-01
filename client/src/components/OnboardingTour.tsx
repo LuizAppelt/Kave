@@ -51,10 +51,12 @@ interface SpotlightRect {
 const POPOVER_WIDTH = 296;
 const POPOVER_ESTIMATED_HEIGHT = 156;
 const SPOTLIGHT_PAD = 4;
+const MAX_MEASURE_ATTEMPTS = 8;
 
 export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: OnboardingTourProps) {
   const [stepIndex, setStepIndex] = useState(0);
   const [rect, setRect] = useState<SpotlightRect | null>(null);
+  const [fallbackModal, setFallbackModal] = useState(false);
   const nextBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const currentStep = TOUR_STEPS[stepIndex];
@@ -62,12 +64,17 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
 
   const measureTarget = useCallback(() => {
     if (!isOpen || !currentStep) return false;
+    // On mobile/narrow viewports (< 768px), sidebar targets are hidden (display: none / 0x0)
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      return false;
+    }
     const el = document.querySelector(`[data-tour="${currentStep.target}"]`);
     if (!el) return false;
 
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) return false;
 
+    setFallbackModal(false);
     setRect({
       top: r.top - SPOTLIGHT_PAD,
       left: r.left - SPOTLIGHT_PAD,
@@ -82,28 +89,38 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
     if (isOpen) {
       setStepIndex(0);
       setRect(null);
+      setFallbackModal(false);
     }
   }, [isOpen]);
 
-  // Wait for DOM mount of target element & track window resize/scroll
+  // Bounded DOM polling with clean centered modal fallback for mobile (< 768px) or hidden targets
   useEffect(() => {
     if (!isOpen) return;
 
     let rafId: number | null = null;
     let pollTimer: number | null = null;
+    let attempts = 0;
 
     const tryMeasure = () => {
-      if (!measureTarget()) {
-        pollTimer = window.setTimeout(() => {
-          rafId = requestAnimationFrame(tryMeasure);
-        }, 60);
+      if (measureTarget()) return;
+      attempts += 1;
+      if (attempts >= MAX_MEASURE_ATTEMPTS || (typeof window !== 'undefined' && window.innerWidth < 768)) {
+        setRect(null);
+        setFallbackModal(true);
+        return;
       }
+      pollTimer = window.setTimeout(() => {
+        rafId = requestAnimationFrame(tryMeasure);
+      }, 60);
     };
 
     tryMeasure();
 
     const handleReposition = () => {
-      measureTarget();
+      if (!measureTarget()) {
+        setRect(null);
+        setFallbackModal(true);
+      }
     };
 
     window.addEventListener('resize', handleReposition);
@@ -119,12 +136,12 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
 
   // Auto-focus primary action button on step change for quick keyboard navigation
   useEffect(() => {
-    if (!isOpen || !rect) return;
+    if (!isOpen || (!rect && !fallbackModal)) return;
     const timer = window.setTimeout(() => {
       nextBtnRef.current?.focus();
     }, 30);
     return () => window.clearTimeout(timer);
-  }, [isOpen, stepIndex, rect]);
+  }, [isOpen, stepIndex, rect, fallbackModal]);
 
   const handleNext = useCallback(() => {
     if (isLastStep) {
@@ -134,7 +151,7 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
     }
   }, [isLastStep, onComplete]);
 
-  // Keyboard navigation: Esc to skip, Enter to advance
+  // Keyboard navigation: Esc to skip
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -148,24 +165,27 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen, onComplete]);
 
-  if (!isOpen || !rect || !currentStep) return null;
+  if (!isOpen || !currentStep || (!rect && !fallbackModal)) return null;
 
-  // Calculate popover coordinates safely inside viewport
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
   const gap = 14;
 
-  let popLeft = rect.left + rect.width + gap;
-  let popTop = rect.top + rect.height / 2 - POPOVER_ESTIMATED_HEIGHT / 2;
+  let popLeft = Math.max(12, Math.round((vw - POPOVER_WIDTH) / 2));
+  let popTop = Math.max(12, Math.round((vh - POPOVER_ESTIMATED_HEIGHT) / 2));
 
-  if (currentStep.placement === 'top-right') {
+  if (rect && !fallbackModal) {
     popLeft = rect.left + rect.width + gap;
-    popTop = rect.top + rect.height - POPOVER_ESTIMATED_HEIGHT;
-  }
+    popTop = rect.top + rect.height / 2 - POPOVER_ESTIMATED_HEIGHT / 2;
 
-  // Clamp inside viewport margins
-  popLeft = Math.max(12, Math.min(popLeft, vw - POPOVER_WIDTH - 12));
-  popTop = Math.max(12, Math.min(popTop, vh - POPOVER_ESTIMATED_HEIGHT - 12));
+    if (currentStep.placement === 'top-right') {
+      popLeft = rect.left + rect.width + gap;
+      popTop = rect.top + rect.height - POPOVER_ESTIMATED_HEIGHT;
+    }
+
+    popLeft = Math.max(12, Math.min(popLeft, vw - POPOVER_WIDTH - 12));
+    popTop = Math.max(12, Math.min(popTop, vh - POPOVER_ESTIMATED_HEIGHT - 12));
+  }
 
   const transitionStyle = fpsMode
     ? 'none'
@@ -179,27 +199,29 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
       className="fixed inset-0 z-[90] select-none"
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Click-blocking transparent layer */}
-      <div className="fixed inset-0" />
+      {/* Click-blocking backdrop (darkened when using centered mobile fallback) */}
+      <div className={`fixed inset-0 ${fallbackModal ? 'bg-black/75' : ''}`} />
 
-      {/* Spotlight Cutout Overlay */}
-      <div
-        className="pointer-events-none fixed"
-        style={{
-          top: rect.top,
-          left: rect.left,
-          width: rect.width,
-          height: rect.height,
-          borderRadius: currentStep.radius,
-          border: '1.5px solid rgba(255, 255, 255, 0.25)',
-          boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.72)',
-          transition: transitionStyle,
-        }}
-      />
+      {/* Spotlight Cutout Overlay (desktop viewports where target is visible) */}
+      {rect && !fallbackModal && (
+        <div
+          className="pointer-events-none fixed"
+          style={{
+            top: rect.top,
+            left: rect.left,
+            width: rect.width,
+            height: rect.height,
+            borderRadius: currentStep.radius,
+            border: '1.5px solid rgba(255, 255, 255, 0.25)',
+            boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.72)',
+            transition: transitionStyle,
+          }}
+        />
+      )}
 
       {/* Compact Coachmark Popover */}
       <div
-        className="fixed w-[296px] rounded-[10px] border border-white/[0.08] bg-[#272930] p-4 shadow-2xl"
+        className="fixed w-[296px] max-w-[calc(100vw-24px)] rounded-[10px] border border-white/[0.08] bg-[#272930] p-4 shadow-2xl"
         style={{
           top: popTop,
           left: popLeft,
@@ -232,7 +254,7 @@ export function OnboardingTour({ isOpen, fpsMode = false, onComplete }: Onboardi
             ref={nextBtnRef}
             type="button"
             onClick={handleNext}
-            className="rounded-md bg-[var(--kave-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] focus:outline-none focus:ring-2 focus:ring-white/30 transition-colors cursor-pointer"
+            className="rounded-md bg-[var(--kave-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] focus:outline-none focus:ring-2 focus:ring-white/30 transition-colors cursor-pointer"
           >
             {isLastStep ? 'Concluir' : 'Entendi'}
           </button>

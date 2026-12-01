@@ -65,11 +65,21 @@ function lightenHex(hex: string, amount = 0.14): string {
     .toUpperCase()}`;
 }
 
-function getContrastText(hex: string): '#000000' | '#FFFFFF' {
-  const [r, g, b] = hexToRgb(hex);
-  // Relative perceptual luminance (sRGB approximation)
-  const yiq = (r * 299 + g * 587 + b * 114) / 1000;
-  return yiq >= 152 ? '#000000' : '#FFFFFF';
+function relativeLuminance(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map((c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function getContrastText(hex: string): '#040406' | '#FFFFFF' {
+  // WCAG 2.1 contrast ratio comparison against white (#FFFFFF) vs ultra-dark (#040406)
+  const bgLum = relativeLuminance(hex);
+  const contrastWhite = (1.0 + 0.05) / (bgLum + 0.05);
+  const darkLum = relativeLuminance('#040406');
+  const contrastDark = (bgLum + 0.05) / (darkLum + 0.05);
+  return contrastDark >= contrastWhite ? '#040406' : '#FFFFFF';
 }
 
 export function applyThemeToDocument(theme: ThemeId, custom: CustomThemeColors): void {

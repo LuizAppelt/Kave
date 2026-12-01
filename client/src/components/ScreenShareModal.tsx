@@ -204,7 +204,7 @@ export function ScreenShareModal({
                 onClose();
                 onStartShare({ resolution, fps, surface, shareAudio });
               }}
-              className="rounded-lg bg-[var(--kave-primary)] px-5 py-2 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
+              className="rounded-lg bg-[var(--kave-primary)] px-5 py-2 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
             >
               Iniciar Transmissão
             </button>

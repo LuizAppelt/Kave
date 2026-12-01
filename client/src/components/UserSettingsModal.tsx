@@ -553,7 +553,7 @@ export function UserSettingsModal({
                         <button
                           type="submit"
                           disabled={!themeCodeInput.trim()}
-                          className="rounded-md bg-[var(--kave-primary)] px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-40 cursor-pointer"
+                          className="rounded-md bg-[var(--kave-primary)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--kave-primary-fg)] disabled:opacity-40 cursor-pointer"
                         >
                           Aplicar
                         </button>

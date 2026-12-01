@@ -142,7 +142,7 @@ export function ServerCreateJoinPanel({
                   <button
                     type="submit"
                     disabled={!serverName.trim() || submitting}
-                    className="shrink-0 rounded-lg bg-[var(--kave-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 cursor-pointer"
+                    className="shrink-0 rounded-lg bg-[var(--kave-primary)] px-4 py-2 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 cursor-pointer"
                   >
                     {submitting ? '...' : 'Criar'}
                   </button>
@@ -190,7 +190,7 @@ export function ServerCreateJoinPanel({
                 <button
                   type="button"
                   onClick={onDone}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--kave-primary)] py-2 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] cursor-pointer"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--kave-primary)] py-2 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] cursor-pointer"
                 >
                   Abrir servidor
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -231,7 +231,7 @@ export function ServerCreateJoinPanel({
           <button
             type="submit"
             disabled={!inviteInput.trim() || submitting}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--kave-primary)] py-2.5 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 cursor-pointer"
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--kave-primary)] py-2.5 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 cursor-pointer"
           >
             {submitting ? 'Entrando...' : 'Entrar no Servidor'}
             <ArrowRight className="h-3.5 w-3.5" />

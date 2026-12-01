@@ -169,7 +169,7 @@ export function ChatPanel({
           <button
             type="button"
             onClick={() => onCallInRoom(conversation)}
-            className="flex items-center gap-1.5 rounded-md bg-[var(--kave-primary)] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 rounded-md bg-[var(--kave-primary)] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
           >
             <Headphones className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Chamar na Sala</span>

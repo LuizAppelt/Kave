@@ -162,7 +162,7 @@
   background: #1f222a;
 }
 
-/* Modo FPS: desativa animações, transições e sombras da interface sem afetar áudio/vídeo */
+/* Modo FPS: desativa animações e transições sem quebrar ring-* (voz/foco) nem o spotlight do tutorial */
 .fps-mode *,
 .fps-mode *::before,
 .fps-mode *::after {
@@ -170,7 +170,6 @@
   animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
   scroll-behavior: auto !important;
-  box-shadow: none !important;
 }
 
 /* 3D Physical Impact Splash Logo Animations (GPU-only: transform & opacity) */

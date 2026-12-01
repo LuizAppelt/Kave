@@ -36,7 +36,12 @@ import {
   stripUserSuffix,
 } from '../lib/social';
 import type { ChatMessage, InputProfile, Participant, StreamSettings } from '../types';
-import { createMicSession, preferStereoOpusSdp, type MicSession } from '../lib/audio';
+import { createMicSession, tuneOpusSdp, type MicSession } from '../lib/audio';
+import {
+  connectLiveKitShareSession,
+  type LiveKitShareSession,
+  type SfuConfig,
+} from '../lib/livekitSfu';
 import { parseSubtitleFile } from '../lib/srt';
 import { getAvatarStyle, setSfxOutputDevice, sfx } from '../lib/sfx';
 import { UserAvatar } from './UserAvatar';
@@ -488,6 +493,18 @@ export function RoomView({
   const localVideoUrlRef = useRef<string | null>(null);
   const subtitleUrlRef = useRef<string | null>(null);
   const stopSharingRef = useRef<() => Promise<void>>(async () => {});
+  const fpsModeRef = useRef<boolean>(fpsMode);
+  const sfuConfigRef = useRef<SfuConfig>({
+    enabled: false,
+    threshold: Math.max(2, Math.min(10, Number(import.meta.env.VITE_SFU_THRESHOLD || 6) || 6)),
+    url: null,
+  });
+  const livekitSessionRef = useRef<LiveKitShareSession | null>(null);
+  const [sfuActive, setSfuActive] = useState(false);
+
+  useEffect(() => {
+    fpsModeRef.current = fpsMode;
+  }, [fpsMode]);
   const onLeaveRef = useRef(onLeave);
   onLeaveRef.current = onLeave;
   const localScreenVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -735,12 +752,65 @@ export function RoomView({
 
       params.encodings[0].maxBitrate = targetBitrate;
       params.encodings[0].maxFramerate = fps;
-      params.degradationPreference = peerCount >= 3 ? 'balanced' : 'maintain-resolution';
+      params.degradationPreference = fps === 60 ? 'maintain-framerate' : 'balanced';
       await sender.setParameters(params);
     } catch {
       // Ignore if restricted before negotiation completes
     }
   };
+
+  const tuneVoiceSender = async (sender: RTCRtpSender) => {
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & {
+        networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+      };
+      enc.maxBitrate = 44_000;
+      enc.priority = 'high';
+      enc.networkPriority = 'high';
+      await sender.setParameters(params);
+    } catch {
+      // Ignore if browser restricts encoding parameters
+    }
+  };
+
+  const ensureLiveKitSession = useCallback(async () => {
+    if (!sfuConfigRef.current.enabled) return null;
+    if (livekitSessionRef.current) return livekitSessionRef.current;
+    try {
+      const session = await connectLiveKitShareSession({
+        roomId: currentRoomIdRef.current,
+        userName: userNameRef.current,
+        onRemoteVideoStream: (peerId, stream) => {
+          setRemoteVideoStreams((prev) => ({ ...prev, [peerId]: stream }));
+          setSelectedVideoPeerId((curr) => curr || peerId);
+          setWatchingRemoteVideo(true);
+        },
+        onRemoteVideoEnded: (peerId) => {
+          setRemoteVideoStreams((prev) => {
+            if (!(peerId in prev)) return prev;
+            const next = { ...prev };
+            delete next[peerId];
+            return next;
+          });
+        },
+      });
+      if (session) {
+        livekitSessionRef.current = session;
+        setSfuActive(true);
+      }
+      return session;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const shouldUseSfuForShare = () =>
+    sfuConfigRef.current.enabled &&
+    peersRef.current.size + 1 >= sfuConfigRef.current.threshold;
 
   const flushPendingIceCandidates = async (entry: PeerNegotiationEntry) => {
     if (!entry.pc.remoteDescription || entry.pendingIceCandidates.length === 0) return;
@@ -827,6 +897,9 @@ export function RoomView({
         direction: micTrack ? 'sendrecv' : 'recvonly',
         streams: micStream ? [micStream] : [],
       });
+      if (micTrack) {
+        tuneVoiceSender(voiceTransceiver.sender);
+      }
       const mediaVideoTransceiver = pc.addTransceiver(shareVideoTrack ?? 'video', {
         direction: shareVideoTrack ? 'sendrecv' : 'recvonly',
         streams: shareStream ? [shareStream] : [],
@@ -873,7 +946,8 @@ export function RoomView({
         try {
           entry.makingOffer = true;
           const offer = await pc.createOffer();
-          if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+          const hasStereoMedia = Boolean(shareStreamRef.current?.getAudioTracks().length);
+          if (offer.sdp) offer.sdp = tuneOpusSdp(offer.sdp, { stereoMedia: hasStereoMedia });
           if (pc.signalingState !== 'stable') return;
           await pc.setLocalDescription(offer);
           socketRef.current?.emit('webrtc-offer', {
@@ -1077,15 +1151,36 @@ export function RoomView({
             }
 
             let lastSpeaking = false;
+            let lastVadTick = 0;
             speakInterval = window.setInterval(() => {
               if (!micSessionRef.current) return;
               const track = micSessionRef.current.outputStream.getAudioTracks()[0];
-              const level = micSessionRef.current.getLevel();
-              if (showAudioMenuRef.current) {
-                setMicLevel(level);
+              const isMutedOrOff = mutedRef.current || deafenedRef.current || !track?.enabled;
+
+              if (isMutedOrOff && !showAudioMenuRef.current) {
+                if (lastSpeaking) {
+                  lastSpeaking = false;
+                  setSelfSpeaking(false);
+                  socketRef.current?.emit('update-status', { speaking: false });
+                }
+                return;
               }
 
               const now = Date.now();
+              const minIntervalMs =
+                document.hidden && !pttEnabledRef.current && noiseGateRef.current === 0
+                  ? 250
+                  : fpsModeRef.current
+                    ? 100
+                    : 60;
+              if (now - lastVadTick < minIntervalMs) return;
+              lastVadTick = now;
+
+              const level = micSessionRef.current.getLevel();
+              if (showAudioMenuRef.current && !document.hidden) {
+                setMicLevel(level);
+              }
+
               let gateOpen = true;
 
               if (pttEnabledRef.current) {
@@ -1103,7 +1198,7 @@ export function RoomView({
               micSessionRef.current.setGateOpen(gateOpen);
 
               const isSpeaking =
-                Boolean(track?.enabled) && gateOpen && level > Math.max(12, noiseGateRef.current);
+                !isMutedOrOff && gateOpen && level > Math.max(12, noiseGateRef.current);
               if (isSpeaking !== lastSpeaking) {
                 lastSpeaking = isSpeaking;
                 setSelfSpeaking(isSpeaking);
@@ -1174,6 +1269,7 @@ export function RoomView({
           selfId: string;
           participants: Participant[];
           messages?: ChatMessage[];
+          sfu?: SfuConfig;
         }) => {
           setAuthPrompt(null);
           setAuthPasswordInput('');
@@ -1185,6 +1281,7 @@ export function RoomView({
           if (data.roomName) setRoomName(data.roomName);
           if (typeof data.hasPassword === 'boolean') setHasPassword(data.hasPassword);
           if (data.hostId) setHostId(data.hostId);
+          if (data.sfu) sfuConfigRef.current = data.sfu;
           setParticipants(data.participants);
           participantIdsRef.current = new Set(data.participants.map((p) => p.id));
 
@@ -1200,6 +1297,12 @@ export function RoomView({
               socket.emit('webrtc-request-renegotiate', { to: p.id });
             }
           });
+          if (
+            sfuConfigRef.current.enabled &&
+            data.participants.length + 1 >= sfuConfigRef.current.threshold
+          ) {
+            ensureLiveKitSession();
+          }
         }
       );
 
@@ -1236,12 +1339,24 @@ export function RoomView({
 
       socket.on('user-joined', (participant: Participant) => {
         participantIdsRef.current.add(participant.id);
-        setParticipants((prev) =>
-          prev.some((p) => p.id === participant.id) ? prev : [...prev, participant]
-        );
+        setParticipants((prev) => {
+          const next = prev.some((p) => p.id === participant.id) ? prev : [...prev, participant];
+          if (
+            sfuConfigRef.current.enabled &&
+            next.length + 1 >= sfuConfigRef.current.threshold
+          ) {
+            ensureLiveKitSession();
+          }
+          return next;
+        });
         if (sfxEnabledRef.current) sfx.join();
         if (selfIdRef.current) {
           ensurePeer(participant.id);
+        }
+        if (shareStreamRef.current) {
+          for (const pc of peersRef.current.values()) {
+            tuneVideoSender(pc, streamSettingsRef.current.fps, streamSettingsRef.current.resolution);
+          }
         }
       });
 
@@ -1250,6 +1365,11 @@ export function RoomView({
         setParticipants((prev) => prev.filter((p) => p.id !== id));
         if (sfxEnabledRef.current) sfx.leave();
         destroyPeer(id);
+        if (shareStreamRef.current) {
+          for (const pc of peersRef.current.values()) {
+            tuneVideoSender(pc, streamSettingsRef.current.fps, streamSettingsRef.current.resolution);
+          }
+        }
       });
 
       socket.on('user-status-updated', (updated: Participant) => {
@@ -1316,8 +1436,12 @@ export function RoomView({
           await pc.setRemoteDescription(new RTCSessionDescription(offer));
           await flushPendingIceCandidates(entry);
 
+          const hasStereoMedia = Boolean(
+            shareStreamRef.current?.getAudioTracks().length ||
+              (typeof offer?.sdp === 'string' && offer.sdp.includes('stereo=1'))
+          );
           const answer = await pc.createAnswer();
-          if (answer.sdp) answer.sdp = preferStereoOpusSdp(answer.sdp);
+          if (answer.sdp) answer.sdp = tuneOpusSdp(answer.sdp, { stereoMedia: hasStereoMedia });
           await pc.setLocalDescription(answer);
           socket.emit('webrtc-answer', { to: from, answer: pc.localDescription });
         } catch {
@@ -1384,7 +1508,8 @@ export function RoomView({
             entry.makingOffer = true;
             try {
               const offer = await entry.pc.createOffer();
-              if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+              const hasStereoMedia = Boolean(shareStreamRef.current?.getAudioTracks().length);
+              if (offer.sdp) offer.sdp = tuneOpusSdp(offer.sdp, { stereoMedia: hasStereoMedia });
               await entry.pc.setLocalDescription(offer);
               socket.emit('webrtc-offer', { to: from, offer: entry.pc.localDescription });
             } finally {
@@ -1397,7 +1522,7 @@ export function RoomView({
       });
 
       pingInterval = window.setInterval(() => {
-        if (!socket.connected) return;
+        if (!socket.connected || document.hidden) return;
         const start = Date.now();
         socket.emit('ping-check', start, () => {
           setPingMs(Date.now() - start);
@@ -1411,6 +1536,9 @@ export function RoomView({
       active = false;
       if (speakInterval) clearInterval(speakInterval);
       if (pingInterval) clearInterval(pingInterval);
+      livekitSessionRef.current?.disconnect();
+      livekitSessionRef.current = null;
+      setSfuActive(false);
       socketRef.current?.emit('leave-room');
       socketRef.current?.disconnect();
       resetAllPeers();
@@ -1420,7 +1548,7 @@ export function RoomView({
       shareStreamRef.current?.getTracks().forEach((t) => t.stop());
       shareStreamRef.current = null;
     };
-  }, [ensurePeer, destroyPeer, resetAllPeers]);
+  }, [ensurePeer, destroyPeer, resetAllPeers, ensureLiveKitSession]);
 
   // Hot-swap microphone without tearing down the call or unmuting a muted user
   const prevMicIdRef = useRef<string | undefined>(selectedMicId);
@@ -1568,24 +1696,32 @@ export function RoomView({
     };
   }, []);
 
-  // Poll WebRTC getStats() only when stats popover is open or video is active
+  // Poll WebRTC getStats() only when stats popover is open or active video is visible (paused when hidden)
   useEffect(() => {
-    const shouldPoll = showStats || sharingMode !== null || remoteVideoStream !== null;
+    const isVideoVisible =
+      sharingMode !== null || (remoteVideoStream !== null && watchingRemoteVideo);
+    const shouldPoll = showStats || isVideoVisible;
     if (!shouldPoll) return;
 
     let cancelled = false;
     const sample = async () => {
+      if (document.hidden && !showStats) return;
       const next = await collectWebRTCStats(peersRef.current, statsPrevRef.current);
       if (!cancelled) setConnStats(next);
     };
 
     sample();
-    const id = window.setInterval(sample, 2000);
+    const id = window.setInterval(sample, fpsMode ? 3000 : 2000);
+    const onVisibility = () => {
+      if (!document.hidden) sample();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [showStats, sharingMode, remoteVideoStream]);
+  }, [showStats, sharingMode, remoteVideoStream, watchingRemoteVideo, fpsMode]);
 
   // Keyboard shortcuts: M (mute), D (deafen), C (chat), + Push-to-Talk key
   useEffect(() => {
@@ -1659,6 +1795,10 @@ export function RoomView({
   const stopSharing = useCallback(async () => {
     broadcastSubtitleCue('');
 
+    if (livekitSessionRef.current) {
+      await livekitSessionRef.current.unpublishStream().catch(() => {});
+    }
+
     if (shareStreamRef.current) {
       shareStreamRef.current.onaddtrack = null;
       shareStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -1691,6 +1831,30 @@ export function RoomView({
   const broadcastShareStream = useCallback(
     async (stream: MediaStream, mode: 'screen' | 'video') => {
       shareStreamRef.current = stream;
+
+      if (shouldUseSfuForShare()) {
+        const sfu = await ensureLiveKitSession();
+        if (sfu) {
+          const { fps, resolution } = streamSettingsRef.current;
+          const maxBitrate =
+            resolution === '1080p'
+              ? fps === 60
+                ? 6_000_000
+                : 4_000_000
+              : fps === 60
+                ? 3_500_000
+                : 2_000_000;
+          try {
+            await sfu.publishStream(stream, maxBitrate, fps);
+            setSharingMode(mode);
+            socketRef.current?.emit('update-status', { sharing: mode });
+            return;
+          } catch {
+            // Fall back to P2P if SFU publish fails
+          }
+        }
+      }
+
       stream.onaddtrack = () => {
         if (shareStreamRef.current === stream) {
           syncShareTracksToAllPeers(stream).catch(() => {});
@@ -1700,7 +1864,7 @@ export function RoomView({
       socketRef.current?.emit('update-status', { sharing: mode });
       await syncShareTracksToAllPeers(stream);
     },
-    [syncShareTracksToAllPeers]
+    [syncShareTracksToAllPeers, ensureLiveKitSession]
   );
 
   const startScreenShare = async (config?: ScreenShareConfig) => {
@@ -2288,6 +2452,14 @@ export function RoomView({
           <div className="flex items-center gap-1.5 rounded-full border border-white/[0.07] bg-black px-2.5 py-1 text-xs text-zinc-400">
             <Users className="h-3.5 w-3.5" />
             <span>{totalCount}</span>
+            {sfuActive && (
+              <span
+                title="LiveKit SFU ativo para calls grandes (6–10 pessoas)"
+                className="ml-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-emerald-300"
+              >
+                SFU
+              </span>
+            )}
           </div>
 
           <button
