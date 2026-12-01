@@ -19,6 +19,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Send,
   Settings,
   Settings2,
   Smile,
@@ -869,6 +870,15 @@ export function ServerTextChannel({
             className="flex h-6 w-6 shrink-0 items-center justify-center text-[var(--kave-muted)] hover:text-white transition-colors cursor-pointer"
           >
             <Smile className="h-4 w-4" />
+          </button>
+
+          <button
+            type="submit"
+            disabled={!draft.trim() && !pendingImage}
+            title="Enviar mensagem"
+            className="flex md:hidden h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--kave-primary)] text-white hover:bg-[var(--kave-primary-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            <Send className="h-4 w-4" />
           </button>
         </form>
       </div>

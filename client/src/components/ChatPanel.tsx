@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Headphones, Menu, Plus, Smile, Users, X } from 'lucide-react';
+import { ArrowLeft, Headphones, Menu, Plus, Send, Smile, Users, X } from 'lucide-react';
 import type { Conversation } from '../types';
 import { UserAvatar } from './UserAvatar';
 import { TypingIndicator, type TypingUser } from './TypingIndicator';
@@ -369,6 +369,15 @@ export function ChatPanel({
               </div>
             )}
           </div>
+
+          <button
+            type="submit"
+            disabled={!draft.trim() && !pendingImage}
+            title="Enviar mensagem"
+            className="flex md:hidden h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--kave-primary)] text-white hover:bg-[var(--kave-primary-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          >
+            <Send className="h-4 w-4" />
+          </button>
         </form>
       </div>
 
