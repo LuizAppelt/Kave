@@ -1,9 +1,12 @@
 const MAX_DIMENSION = 1280;
 const MAX_RAW_GIF_BYTES = 2_000_000;
+const MAX_RAW_IMAGE_BYTES = 12_000_000;
+const MAX_DATA_URL_LENGTH = 4_400_000;
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export async function readAndCompressImage(file: File): Promise<string> {
-  if (!file.type.startsWith('image/')) {
-    throw new Error('Selecione um arquivo de imagem válido.');
+  if (!ALLOWED_IMAGE_MIMES.has(file.type)) {
+    throw new Error('Formato não suportado. Use PNG, JPEG, WebP ou GIF.');
   }
 
   // Keep animated GIFs intact up to 2MB
@@ -11,7 +14,15 @@ export async function readAndCompressImage(file: File): Promise<string> {
     if (file.size > MAX_RAW_GIF_BYTES) {
       throw new Error('GIF muito grande (máximo 2 MB).');
     }
-    return readFileAsDataUrl(file);
+    const gifUrl = await readFileAsDataUrl(file);
+    if (gifUrl.length > MAX_DATA_URL_LENGTH) {
+      throw new Error('GIF excede o limite de envio.');
+    }
+    return gifUrl;
+  }
+
+  if (file.size > MAX_RAW_IMAGE_BYTES) {
+    throw new Error('Imagem muito grande (máximo 12 MB).');
   }
 
   const dataUrl = await readFileAsDataUrl(file);
@@ -30,6 +41,10 @@ export async function readAndCompressImage(file: File): Promise<string> {
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
+        if (dataUrl.length > MAX_DATA_URL_LENGTH) {
+          reject(new Error('Imagem excede o limite de envio.'));
+          return;
+        }
         resolve(dataUrl);
         return;
       }
@@ -38,7 +53,12 @@ export async function readAndCompressImage(file: File): Promise<string> {
       // Preserve transparency for PNG/WebP when small, otherwise use WebP/JPEG
       const outMime = file.type === 'image/png' ? 'image/webp' : 'image/jpeg';
       const compressed = canvas.toDataURL(outMime, 0.84);
-      resolve(compressed.length < dataUrl.length ? compressed : dataUrl);
+      const result = compressed.length < dataUrl.length ? compressed : dataUrl;
+      if (result.length > MAX_DATA_URL_LENGTH) {
+        reject(new Error('Imagem ainda muito grande após compressão.'));
+        return;
+      }
+      resolve(result);
     };
     img.onerror = () => reject(new Error('Não foi possível processar a imagem.'));
     img.src = dataUrl;

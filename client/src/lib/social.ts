@@ -71,9 +71,10 @@ export function saveEmail(email: string): void {
   localStorage.setItem(KEY_EMAIL, email);
 }
 
-export function loadFriends(): PublicUser[] {
+export function loadFriends(userId?: string): PublicUser[] {
+  if (!userId) return [];
   try {
-    const raw = localStorage.getItem(KEY_FRIENDS);
+    const raw = localStorage.getItem(`${KEY_FRIENDS}_${userId}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -82,17 +83,19 @@ export function loadFriends(): PublicUser[] {
   }
 }
 
-export function saveFriends(friends: PublicUser[]): void {
+export function saveFriends(friends: PublicUser[], userId?: string): void {
+  if (!userId) return;
   try {
-    localStorage.setItem(KEY_FRIENDS, JSON.stringify(friends));
+    localStorage.setItem(`${KEY_FRIENDS}_${userId}`, JSON.stringify(friends));
   } catch {
     // ignore quota errors
   }
 }
 
-export function loadFriendRequests(): FriendRequest[] {
+export function loadFriendRequests(userId?: string): FriendRequest[] {
+  if (!userId) return [];
   try {
-    const raw = localStorage.getItem(KEY_FRIEND_REQUESTS);
+    const raw = localStorage.getItem(`${KEY_FRIEND_REQUESTS}_${userId}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -101,17 +104,19 @@ export function loadFriendRequests(): FriendRequest[] {
   }
 }
 
-export function saveFriendRequests(requests: FriendRequest[]): void {
+export function saveFriendRequests(requests: FriendRequest[], userId?: string): void {
+  if (!userId) return;
   try {
-    localStorage.setItem(KEY_FRIEND_REQUESTS, JSON.stringify(requests));
+    localStorage.setItem(`${KEY_FRIEND_REQUESTS}_${userId}`, JSON.stringify(requests));
   } catch {
     // ignore quota errors
   }
 }
 
-export function loadConversations(): Conversation[] {
+export function loadConversations(userId?: string): Conversation[] {
+  if (!userId) return [];
   try {
-    const raw = localStorage.getItem(KEY_CONVERSATIONS);
+    const raw = localStorage.getItem(`${KEY_CONVERSATIONS}_${userId}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -120,7 +125,8 @@ export function loadConversations(): Conversation[] {
   }
 }
 
-export function saveConversations(conversations: Conversation[]): void {
+export function saveConversations(conversations: Conversation[], userId?: string): void {
+  if (!userId) return;
   try {
     const trimmed = conversations.map((c) => ({
       ...c,
@@ -129,9 +135,20 @@ export function saveConversations(conversations: Conversation[]): void {
           ? c.messages.slice(-MAX_MESSAGES_PER_CONVERSATION)
           : c.messages,
     }));
-    localStorage.setItem(KEY_CONVERSATIONS, JSON.stringify(trimmed));
+    localStorage.setItem(`${KEY_CONVERSATIONS}_${userId}`, JSON.stringify(trimmed));
   } catch {
     // ignore quota errors
+  }
+}
+
+export function clearLegacyUnscopedSocialStorage(): void {
+  try {
+    localStorage.removeItem(KEY_FRIENDS);
+    localStorage.removeItem(KEY_FRIEND_REQUESTS);
+    localStorage.removeItem(KEY_CONVERSATIONS);
+    localStorage.removeItem(KEY_EMAIL);
+  } catch {
+    // ignore storage errors
   }
 }
 
