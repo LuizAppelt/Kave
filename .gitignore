@@ -23,6 +23,7 @@ client/src-tauri/target/
 
 # Dados locais em runtime
 server/data/
+server/uploads/
 
 # Logs
 logs/
