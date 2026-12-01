@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kave · Arquitetura do Sistema</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      /* Kave Graphite Indigo Dark Skin mapped to Diagram Design semantic roles */
+      --color-paper:   #0b0c0f;
+      --color-paper-2: #111318;
+      --color-ink:     #f2f3f5;
+      --color-muted:   #a1a8b3;
+      --color-soft:    #8a919b;
+      --color-accent:  #818cf8;
+      --color-link:    #34d399;
+      --color-border:  rgba(242,243,245,0.12);
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; position: relative; }
+
+    .header-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+      flex-wrap: wrap;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .hint {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      color: var(--color-soft);
+      letter-spacing: 0.04em;
+    }
+
+    .lang-toggle {
+      display: inline-flex;
+      border: 1px solid var(--color-border);
+      border-radius: 6px;
+      background: var(--color-paper-2);
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .lang-btn {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      color: var(--color-muted);
+      background: transparent;
+      border: none;
+      border-radius: 4px;
+      padding: 0.3rem 0.6rem;
+      cursor: pointer;
+    }
+
+    .lang-btn[aria-pressed="true"] {
+      background: rgba(99,102,241,0.18);
+      color: var(--color-ink);
+    }
+
+    .lang-btn:hover:not([aria-pressed="true"]) {
+      color: var(--color-ink);
+    }
+
+    .diagram-container { width: 100%; overflow-x: auto; position: relative; }
+
+    svg { width: 100%; min-width: 1000px; display: block; }
+
+    .node-hit { cursor: pointer; }
+    .node-hit:hover .node-box { stroke-width: 1.6; }
+
+    .node-tooltip {
+      position: fixed;
+      z-index: 50;
+      max-width: 300px;
+      background: var(--color-paper-2);
+      border: 1px solid rgba(129,140,248,0.45);
+      border-radius: 6px;
+      padding: 0.7rem 0.85rem;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+
+    .node-tooltip.visible { opacity: 1; }
+
+    .node-tooltip-tag {
+      font-family: var(--font-mono);
+      font-size: 0.64rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--color-accent);
+      margin-bottom: 0.2rem;
+    }
+
+    .node-tooltip-title {
+      font-family: var(--font-sans);
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--color-ink);
+      margin-bottom: 0.3rem;
+    }
+
+    .node-tooltip-body {
+      font-family: var(--font-sans);
+      font-size: 0.76rem;
+      line-height: 1.45;
+      color: var(--color-muted);
+    }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+      .controls, .node-tooltip { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <div class="header-row">
+      <div>
+        <p class="eyebrow" id="ui-eyebrow">Arquitetura · Kave</p>
+        <h1 id="ui-h1">Kave — Arquitetura do Sistema</h1>
+      </div>
+      <div class="controls">
+        <span class="hint" id="ui-hint">Passe o mouse nos blocos para ver detalhes</span>
+        <div class="lang-toggle" role="group" aria-label="Idioma / Language">
+          <button type="button" class="lang-btn" data-lang="pt" aria-pressed="true">PT-BR</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1000 564" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="kave-architecture-title kave-architecture-desc">
+        <title id="kave-architecture-title">Kave — Arquitetura do Sistema</title>
+        <desc id="kave-architecture-desc">Arquitetura do Kave separando o plano de controle (Express Auth API, Socket.IO Realtime Hub e persistência em JSON no Render) do plano de mídia direta WebRTC P2P entre o cliente Web/Tauri e os peers remotos via Google STUN.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#a1a8b3"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#818cf8"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#34d399"/>
+          </marker>
+        </defs>
+
+        <!-- Background -->
+        <rect width="100%" height="100%" fill="#0b0c0f"/>
+
+        <!-- Zones (drawn before arrows and nodes) -->
+        <rect x="32" y="36" width="240" height="396" rx="8"
+              fill="rgba(242,243,245,0.02)" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+        <rect x="72" y="40" width="160" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="z-client" x="152" y="49" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">CLIENTE · WEB / TAURI</text>
+
+        <rect x="356" y="36" width="288" height="396" rx="8"
+              fill="rgba(242,243,245,0.02)" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+        <rect x="424" y="40" width="128" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="z-backend" x="488" y="49" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">BACKEND · RENDER</text>
+
+        <rect x="728" y="36" width="240" height="264" rx="8"
+              fill="rgba(242,243,245,0.02)" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+        <rect x="784" y="40" width="128" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="z-external" x="848" y="49" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">EXTERNOS &amp; P2P</text>
+
+        <!-- Arrows first (drawn behind nodes) -->
+        <line x1="152" y1="144" x2="152" y2="200" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <line x1="152" y1="276" x2="152" y2="332" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 248,216 H 284 Q 292,216 292,208 V 116 Q 292,108 300,108 H 384"
+              fill="none" stroke="#34d399" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <line x1="248" y1="240" x2="384" y2="240" stroke="#818cf8" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <path d="M 248,360 H 316 Q 324,360 324,352 V 268 Q 324,260 332,260 H 384"
+              fill="none" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <line x1="592" y1="96" x2="752" y2="96" stroke="#34d399" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <line x1="592" y1="236" x2="752" y2="236" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="488" y1="276" x2="488" y2="332" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 592,124 H 616 Q 624,124 624,132 V 228 a 8,8 0 0,0 0,16 V 352 Q 624,360 616,360 H 592"
+              fill="none" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <path d="M 152,408 V 456 Q 152,464 160,464 H 840 Q 848,464 848,456 V 276"
+              fill="none" stroke="#818cf8" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+        <!-- Arrow labels (opaque paper mask, 6-10px gap from stroke) -->
+        <rect x="160" y="164" width="68" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-ipc" x="194" y="173" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">IPC · TRAY</text>
+
+        <rect x="160" y="296" width="84" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-media" x="202" y="305" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">CONTROLE MÍDIA</text>
+
+        <rect x="300" y="160" width="68" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-auth" x="334" y="169" fill="#34d399" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS AUTH</text>
+
+        <rect x="304" y="220" width="64" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-sio" x="336" y="229" fill="#818cf8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SOCKET.IO</text>
+
+        <rect x="332" y="296" width="60" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-sdp" x="362" y="305" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SDP · ICE</text>
+
+        <rect x="636" y="76" width="80" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-jwks" x="676" y="85" fill="#34d399" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">VALIDA JWKS</text>
+
+        <rect x="648" y="216" width="76" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-sig" x="686" y="225" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SINALIZAÇÃO</text>
+
+        <rect x="496" y="296" width="68" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-srv" x="530" y="305" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SERVIDORES</text>
+
+        <rect x="632" y="160" width="72" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-usr" x="668" y="169" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">USERS.JSON</text>
+
+        <rect x="460" y="444" width="80" height="12" rx="2" fill="#0b0c0f"/>
+        <text id="a-p2p" x="500" y="453" fill="#818cf8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">WEBRTC P2P</text>
+
+        <!-- Nodes (drawn on top of arrows) -->
+
+        <!-- Node 1: Tauri 2 + Local Store -->
+        <g class="node-hit" data-node="tauri">
+          <title id="t-tauri">App desktop nativo em Rust (Tauri 2) com bandeja do sistema, atalhos globais de mute/deafen e cache local em localStorage.</title>
+          <rect x="56" y="68" width="192" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="56" y="68" width="192" height="76" rx="6" fill="rgba(242,243,245,0.04)" stroke="#a1a8b3" stroke-width="1"/>
+          <rect x="64" y="76" width="32" height="12" rx="2" fill="transparent" stroke="rgba(161,168,179,0.45)" stroke-width="0.8"/>
+          <text x="80" y="85" fill="#a1a8b3" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">RUST</text>
+          <text id="n-tauri" x="152" y="108" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Tauri 2 + Armaz. Local</text>
+          <text id="s-tauri" x="152" y="126" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Tray · Atalhos · Storage</text>
+        </g>
+
+        <!-- Node 2: React 19 + Tailwind -->
+        <g class="node-hit" data-node="react">
+          <title id="t-react">Interface principal em React 19 + Tailwind CSS 4: salas de voz, servidores fixos, lista de amigos, DMs, grupos, onboarding e temas.</title>
+          <rect x="56" y="200" width="192" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="56" y="200" width="192" height="76" rx="6" fill="#111318" stroke="#f2f3f5" stroke-width="1"/>
+          <rect x="64" y="208" width="24" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.40)" stroke-width="0.8"/>
+          <text x="76" y="217" fill="#f2f3f5" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">UI</text>
+          <text id="n-react" x="152" y="240" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">React 19 + Tailwind</text>
+          <text id="s-react" x="152" y="258" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Salas · Servidores · DMs</text>
+        </g>
+
+        <!-- Node 3: WebRTC Media Engine (Focal 1) -->
+        <g class="node-hit" data-node="webrtc">
+          <title id="t-webrtc">Plano de mídia P2P de baixa latência: áudio Opus estéreo com controle individual de volume, transmissão de tela (720p/1080p) e vídeo local com legendas .srt.</title>
+          <rect x="56" y="332" width="192" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="56" y="332" width="192" height="76" rx="6" fill="rgba(99,102,241,0.12)" stroke="#818cf8" stroke-width="1"/>
+          <rect x="64" y="340" width="28" height="12" rx="2" fill="transparent" stroke="rgba(129,140,248,0.55)" stroke-width="0.8"/>
+          <text x="78" y="349" fill="#818cf8" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">P2P</text>
+          <text x="240" y="400" fill="rgba(129,140,248,0.12)" font-size="28" font-weight="600" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">01</text>
+          <text id="n-webrtc" x="152" y="372" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Motor de Mídia WebRTC</text>
+          <text id="s-webrtc" x="152" y="390" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Opus · Tela · Vídeo .srt</text>
+        </g>
+
+        <!-- Node 4: Express Auth API -->
+        <g class="node-hit" data-node="express">
+          <title id="t-express">API REST em Express 5: valida id_token do Google via JWKS, emite sessão JWT HS256 em cookie HttpOnly (30 dias) e expõe /auth/* e /health.</title>
+          <rect x="384" y="68" width="208" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="384" y="68" width="208" height="76" rx="6" fill="#111318" stroke="#f2f3f5" stroke-width="1"/>
+          <rect x="392" y="76" width="32" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.40)" stroke-width="0.8"/>
+          <text x="408" y="85" fill="#f2f3f5" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">AUTH</text>
+          <text id="n-express" x="488" y="108" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">API de Auth Express</text>
+          <text id="s-express" x="488" y="126" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">JWT HS256 · /auth/*</text>
+        </g>
+
+        <!-- Node 5: Socket.IO Realtime Hub (Focal 2) -->
+        <g class="node-hit" data-node="socketio">
+          <title id="t-socketio">Hub em tempo real (Socket.IO 4.8): orquestra sinalização WebRTC (offer/answer/ICE), salas de voz, servidores fixos, chat, presença online e convites.</title>
+          <rect x="384" y="200" width="208" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="384" y="200" width="208" height="76" rx="6" fill="rgba(99,102,241,0.12)" stroke="#818cf8" stroke-width="1"/>
+          <rect x="392" y="208" width="28" height="12" rx="2" fill="transparent" stroke="rgba(129,140,248,0.55)" stroke-width="0.8"/>
+          <text x="406" y="217" fill="#818cf8" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HUB</text>
+          <text x="584" y="268" fill="rgba(129,140,248,0.12)" font-size="28" font-weight="600" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">02</text>
+          <text id="n-socketio" x="488" y="240" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Hub Realtime Socket.IO</text>
+          <text id="s-socketio" x="488" y="258" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Sinalização · Chat · Social</text>
+        </g>
+
+        <!-- Node 6: JSON File Store -->
+        <g class="node-hit" data-node="json">
+          <title id="t-json">Persistência leve em disco (server/data/): salva contas em users.json, servidores fixos em servers.json e filas offline em pending_queues.json.</title>
+          <rect x="384" y="332" width="208" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="384" y="332" width="208" height="76" rx="6" fill="rgba(242,243,245,0.04)" stroke="#a1a8b3" stroke-width="1"/>
+          <rect x="392" y="340" width="32" height="12" rx="2" fill="transparent" stroke="rgba(161,168,179,0.45)" stroke-width="0.8"/>
+          <text x="408" y="349" fill="#a1a8b3" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">DATA</text>
+          <text id="n-json" x="488" y="372" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Persistência em JSON</text>
+          <text id="s-json" x="488" y="390" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">users · servers · queues</text>
+        </g>
+
+        <!-- Node 7: Google Identity -->
+        <g class="node-hit" data-node="google">
+          <title id="t-google">Provedor externo de login (Google OAuth 2.0): fornece chaves públicas JWKS para verificação criptográfica dos tokens de identidade.</title>
+          <rect x="752" y="68" width="192" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="752" y="68" width="192" height="76" rx="6" fill="rgba(242,243,245,0.03)" stroke="rgba(242,243,245,0.30)" stroke-width="1"/>
+          <rect x="760" y="76" width="28" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.22)" stroke-width="0.8"/>
+          <text x="774" y="85" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+          <text id="n-google" x="848" y="108" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Google Identity</text>
+          <text id="s-google" x="848" y="126" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">OAuth 2.0 · JWKS</text>
+        </g>
+
+        <!-- Node 8: Peers & Google STUN -->
+        <g class="node-hit" data-node="peers">
+          <title id="t-peers">Outros participantes da sala + servidores STUN públicos do Google para descoberta de NAT e conexão direta P2P de áudio e vídeo.</title>
+          <rect x="752" y="200" width="192" height="76" rx="6" fill="#0b0c0f"/>
+          <rect class="node-box" x="752" y="200" width="192" height="76" rx="6" fill="rgba(242,243,245,0.03)" stroke="rgba(242,243,245,0.30)" stroke-width="1"/>
+          <rect x="760" y="208" width="32" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.22)" stroke-width="0.8"/>
+          <text x="776" y="217" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PEER</text>
+          <text id="n-peers" x="848" y="240" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Peers &amp; Google STUN</text>
+          <text id="s-peers" x="848" y="258" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">stun.l.google.com:19302</text>
+        </g>
+
+        <!-- Legend strip -->
+        <line x1="32" y1="496" x2="968" y2="496" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+        <text id="l-head" x="32" y="512" fill="#a1a8b3" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGENDA</text>
+
+        <rect x="32" y="528" width="14" height="10" rx="2" fill="rgba(99,102,241,0.12)" stroke="#818cf8" stroke-width="1"/>
+        <text id="l-focal" x="52" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Núcleo focal</text>
+
+        <rect x="136" y="528" width="14" height="10" rx="2" fill="#111318" stroke="#f2f3f5" stroke-width="1"/>
+        <text id="l-app" x="156" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">App / API</text>
+
+        <rect x="232" y="528" width="14" height="10" rx="2" fill="rgba(242,243,245,0.04)" stroke="#a1a8b3" stroke-width="1"/>
+        <text id="l-store" x="252" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Armaz.</text>
+
+        <rect x="312" y="528" width="14" height="10" rx="2" fill="rgba(242,243,245,0.03)" stroke="rgba(242,243,245,0.30)" stroke-width="1"/>
+        <text id="l-ext" x="332" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Externo / Peer</text>
+
+        <line x1="440" y1="534" x2="468" y2="534" stroke="#818cf8" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text id="l-p2p" x="476" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Fluxo P2P</text>
+
+        <line x1="572" y1="534" x2="600" y2="534" stroke="#34d399" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text id="l-https" x="608" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">HTTPS / OAuth</text>
+
+        <line x1="712" y1="534" x2="740" y2="534" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text id="l-int" x="748" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Interno</text>
+
+        <line x1="820" y1="534" x2="848" y2="534" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text id="l-async" x="856" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Assínc. / IPC</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="node-tooltip" id="node-tooltip" role="tooltip" aria-hidden="true">
+    <div class="node-tooltip-tag" id="tt-tag"></div>
+    <div class="node-tooltip-title" id="tt-title"></div>
+    <div class="node-tooltip-body" id="tt-body"></div>
+  </div>
+
+  <script>
+    (function () {
+      const i18n = {
+        pt: {
+          htmlLang: 'pt-BR',
+          pageTitle: 'Kave · Arquitetura do Sistema',
+          'ui-eyebrow': 'Arquitetura · Kave',
+          'ui-h1': 'Kave — Arquitetura do Sistema',
+          'ui-hint': 'Passe o mouse nos blocos para ver detalhes',
+          'kave-architecture-title': 'Kave — Arquitetura do Sistema',
+          'kave-architecture-desc': 'Arquitetura do Kave separando o plano de controle (Express Auth API, Socket.IO Realtime Hub e persistência em JSON no Render) do plano de mídia direta WebRTC P2P entre o cliente Web/Tauri e os peers remotos via Google STUN.',
+          'z-client': 'CLIENTE · WEB / TAURI',
+          'z-backend': 'BACKEND · RENDER',
+          'z-external': 'EXTERNOS & P2P',
+          'a-ipc': 'IPC · TRAY',
+          'a-media': 'CONTROLE MÍDIA',
+          'a-auth': 'HTTPS AUTH',
+          'a-sio': 'SOCKET.IO',
+          'a-sdp': 'SDP · ICE',
+          'a-jwks': 'VALIDA JWKS',
+          'a-sig': 'SINALIZAÇÃO',
+          'a-srv': 'SERVIDORES',
+          'a-usr': 'USERS.JSON',
+          'a-p2p': 'WEBRTC P2P',
+          'n-tauri': 'Tauri 2 + Armaz. Local',
+          's-tauri': 'Tray · Atalhos · Storage',
+          'n-react': 'React 19 + Tailwind',
+          's-react': 'Salas · Servidores · DMs',
+          'n-webrtc': 'Motor de Mídia WebRTC',
+          's-webrtc': 'Opus · Tela · Vídeo .srt',
+          'n-express': 'API de Auth Express',
+          's-express': 'JWT HS256 · /auth/*',
+          'n-socketio': 'Hub Realtime Socket.IO',
+          's-socketio': 'Sinalização · Chat · Social',
+          'n-json': 'Persistência em JSON',
+          's-json': 'users · servers · queues',
+          'n-google': 'Google Identity',
+          's-google': 'OAuth 2.0 · JWKS',
+          'n-peers': 'Peers & Google STUN',
+          's-peers': 'stun.l.google.com:19302',
+          'l-head': 'LEGENDA',
+          'l-focal': 'Núcleo focal',
+          'l-app': 'App / API',
+          'l-store': 'Armaz.',
+          'l-ext': 'Externo / Peer',
+          'l-p2p': 'Fluxo P2P',
+          'l-https': 'HTTPS / OAuth',
+          'l-int': 'Interno',
+          'l-async': 'Assínc. / IPC',
+          tooltips: {
+            tauri: { tag: 'RUST · DESKTOP', title: 'Tauri 2 + Armazenamento Local', body: 'App desktop nativo ultraleve em Rust com bandeja do sistema (tray), atalhos globais de mute/deafen e cache local em localStorage.' },
+            react: { tag: 'UI · FRONTEND', title: 'React 19 + Tailwind CSS 4', body: 'Interface principal em Vite: salas de voz, servidores fixos, lista de amigos, DMs, grupos, onboarding guiado e temas personalizáveis.' },
+            webrtc: { tag: 'P2P · MÍDIA', title: 'Motor de Mídia WebRTC', body: 'Áudio Opus estéreo com volume individual, compartilhamento de tela (720p/1080p, 30/60fps) e player de vídeo local com legendas .srt.' },
+            express: { tag: 'AUTH · REST', title: 'API de Autenticação Express 5', body: 'Valida o id_token do Google via JWKS, emite sessão JWT HS256 em cookie HttpOnly (30 dias) e expõe /auth/* e /health.' },
+            socketio: { tag: 'HUB · REALTIME', title: 'Hub Realtime Socket.IO 4.8', body: 'Orquestra sinalização WebRTC (offer, answer, ICE), salas de voz, servidores fixos, chat em tempo real, presença online e convites.' },
+            json: { tag: 'DATA · DISCO', title: 'Persistência em JSON', body: 'Armazenamento leve em server/data/: contas em users.json, servidores fixos em servers.json e filas offline em pending_queues.json.' },
+            google: { tag: 'EXTERNO · OAUTH', title: 'Google Identity', body: 'Provedor OAuth 2.0 que autentica usuários e expõe chaves públicas JWKS para verificação criptográfica no servidor.' },
+            peers: { tag: 'PEER · NAT', title: 'Peers Remotos & Google STUN', body: 'Demais participantes da sala conectados via WebRTC P2P direto, com servidores STUN do Google para descoberta de NAT.' }
+          }
+        },
+        en: {
+          htmlLang: 'en',
+          pageTitle: 'Kave · System Architecture',
+          'ui-eyebrow': 'Architecture · Kave',
+          'ui-h1': 'Kave — System Architecture',
+          'ui-hint': 'Hover any block to inspect details',
+          'kave-architecture-title': 'Kave — System Architecture',
+          'kave-architecture-desc': 'Kave architecture separating the control plane (Express Auth API, Socket.IO Realtime Hub, and JSON persistence on Render) from the direct WebRTC P2P media plane between Web/Tauri clients and remote peers via Google STUN.',
+          'z-client': 'CLIENT · WEB / TAURI',
+          'z-backend': 'BACKEND · RENDER',
+          'z-external': 'EXTERNAL & P2P',
+          'a-ipc': 'IPC · TRAY',
+          'a-media': 'MEDIA CTRL',
+          'a-auth': 'HTTPS AUTH',
+          'a-sio': 'SOCKET.IO',
+          'a-sdp': 'SDP · ICE',
+          'a-jwks': 'JWKS VERIFY',
+          'a-sig': 'SIGNALING',
+          'a-srv': 'SERVERS',
+          'a-usr': 'USERS.JSON',
+          'a-p2p': 'WEBRTC P2P',
+          'n-tauri': 'Tauri 2 + Local Store',
+          's-tauri': 'Tray · Hotkeys · Storage',
+          'n-react': 'React 19 + Tailwind',
+          's-react': 'Rooms · Servers · DMs',
+          'n-webrtc': 'WebRTC Media Engine',
+          's-webrtc': 'Opus · Screen · .srt',
+          'n-express': 'Express Auth API',
+          's-express': 'JWT HS256 · /auth/*',
+          'n-socketio': 'Socket.IO Realtime Hub',
+          's-socketio': 'Signaling · Chat · Social',
+          'n-json': 'JSON File Persistence',
+          's-json': 'users · servers · queues',
+          'n-google': 'Google Identity',
+          's-google': 'OAuth 2.0 · JWKS',
+          'n-peers': 'Peers & Google STUN',
+          's-peers': 'stun.l.google.com:19302',
+          'l-head': 'LEGEND',
+          'l-focal': 'Focal core',
+          'l-app': 'App / API',
+          'l-store': 'Store',
+          'l-ext': 'External / Peer',
+          'l-p2p': 'Primary / P2P',
+          'l-https': 'HTTPS / OAuth',
+          'l-int': 'Internal',
+          'l-async': 'Async / IPC',
+          tooltips: {
+            tauri: { tag: 'RUST · DESKTOP', title: 'Tauri 2 + Local Store', body: 'Lightweight native Rust desktop shell with system tray, global mute/deafen shortcuts, and localStorage state.' },
+            react: { tag: 'UI · FRONTEND', title: 'React 19 + Tailwind CSS 4', body: 'Main Vite frontend: voice rooms, fixed servers, friends list, DMs, groups, guided onboarding, and custom themes.' },
+            webrtc: { tag: 'P2P · MEDIA', title: 'WebRTC Media Engine', body: 'Low-latency stereo Opus audio with per-user volume, screen sharing (720p/1080p, 30/60fps), and local video playback with .srt captions.' },
+            express: { tag: 'AUTH · REST', title: 'Express 5 Auth API', body: 'Verifies Google id_token against Google JWKS, issues 30-day HS256 JWT HttpOnly cookies, and serves /auth/* and /health.' },
+            socketio: { tag: 'HUB · REALTIME', title: 'Socket.IO 4.8 Realtime Hub', body: 'Coordinates WebRTC signaling (offer, answer, ICE), voice rooms, fixed servers, real-time chat, online presence, and invites.' },
+            json: { tag: 'DATA · DISK', title: 'JSON File Persistence', body: 'Lightweight disk storage in server/data/: accounts in users.json, fixed servers in servers.json, and offline queues in pending_queues.json.' },
+            google: { tag: 'EXTERNAL · OAUTH', title: 'Google Identity', body: 'OAuth 2.0 identity provider serving public JWKS keys for cryptographic token verification on the backend.' },
+            peers: { tag: 'PEER · NAT', title: 'Remote Peers & Google STUN', body: 'Other room participants connected via direct WebRTC P2P, assisted by Google public STUN servers for NAT traversal.' }
+          }
+        }
+      };
+
+      let currentLang = 'pt';
+      const tooltip = document.getElementById('node-tooltip');
+      const ttTag = document.getElementById('tt-tag');
+      const ttTitle = document.getElementById('tt-title');
+      const ttBody = document.getElementById('tt-body');
+
+      function applyLang(lang) {
+        currentLang = lang;
+        const dict = i18n[lang];
+        document.documentElement.lang = dict.htmlLang;
+        document.title = dict.pageTitle;
+        Object.keys(dict).forEach((key) => {
+          if (key === 'htmlLang' || key === 'pageTitle' || key === 'tooltips') return;
+          const el = document.getElementById(key);
+          if (el) el.textContent = dict[key];
+        });
+        Object.keys(dict.tooltips).forEach((nodeKey) => {
+          const tEl = document.getElementById('t-' + nodeKey);
+          if (tEl) tEl.textContent = dict.tooltips[nodeKey].body;
+        });
+        document.querySelectorAll('.lang-btn').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.lang === lang));
+        });
+      }
+
+      document.querySelectorAll('.lang-btn').forEach((btn) => {
+        btn.addEventListener('click', () => applyLang(btn.dataset.lang));
+      });
+
+      function positionTooltip(e) {
+        const pad = 14;
+        const rect = tooltip.getBoundingClientRect();
+        let x = e.clientX + pad;
+        let y = e.clientY + pad;
+        if (x + rect.width > window.innerWidth - 12) x = e.clientX - rect.width - pad;
+        if (y + rect.height > window.innerHeight - 12) y = e.clientY - rect.height - pad;
+        tooltip.style.left = Math.max(12, x) + 'px';
+        tooltip.style.top = Math.max(12, y) + 'px';
+      }
+
+      document.querySelectorAll('.node-hit').forEach((group) => {
+        group.addEventListener('mouseenter', (e) => {
+          const info = i18n[currentLang].tooltips[group.dataset.node];
+          if (!info) return;
+          ttTag.textContent = info.tag;
+          ttTitle.textContent = info.title;
+          ttBody.textContent = info.body;
+          tooltip.classList.add('visible');
+          tooltip.setAttribute('aria-hidden', 'false');
+          positionTooltip(e);
+        });
+        group.addEventListener('mousemove', positionTooltip);
+        group.addEventListener('mouseleave', () => {
+          tooltip.classList.remove('visible');
+          tooltip.setAttribute('aria-hidden', 'true');
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
