@@ -28,6 +28,7 @@ import { applyThemeToDocument } from './lib/theme';
 import {
   buildInviteLink,
   clearLegacyUnscopedSocialStorage,
+  emitWithAck,
   extractInviteCode,
   getOrCreateUserId,
   loadConversations,
@@ -98,6 +99,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [googleClientId, setGoogleClientId] = useState<string | null>(null);
+  const [googleDesktopClientId, setGoogleDesktopClientId] = useState<string | null>(null);
 
   const userId = authUser?.id || fallbackUserId;
   const [userName, setUserName] = useState<string>(
@@ -209,9 +211,10 @@ export default function App() {
   useEffect(() => {
     let active = true;
     clearLegacyUnscopedSocialStorage();
-    fetchAuthMe().then(({ user, googleClientId: cid }) => {
+    fetchAuthMe().then(({ user, googleClientId: cid, googleDesktopClientId: dcid }) => {
       if (!active) return;
       setGoogleClientId(cid);
+      setGoogleDesktopClientId(dcid);
       if (user) {
         setAuthUser(user);
         setUserName(user.name);
@@ -659,7 +662,13 @@ export default function App() {
 
     socket.on(
       'group:created',
-      (payload: { id: string; name: string; members?: PublicUser[]; createdAt?: number }) => {
+      (payload: {
+        id: string;
+        name: string;
+        members?: PublicUser[];
+        createdAt?: number;
+        timestamp?: number;
+      }) => {
         if (!payload?.id) return;
         setConversations((prev) => {
           if (prev.some((c) => c.id === payload.id)) return prev;
@@ -670,7 +679,7 @@ export default function App() {
             members: Array.isArray(payload.members) ? payload.members : [],
             messages: [],
             unread: 0,
-            lastMessageAt: payload.createdAt || Date.now(),
+            lastMessageAt: payload.createdAt || payload.timestamp || Date.now(),
           };
           return [newGroup, ...prev];
         });
@@ -921,19 +930,15 @@ export default function App() {
     });
   }, []);
 
-  const handleSendFriendRequest = useCallback((toUserId: string): Promise<boolean> => {
-    return new Promise((resolve) => {
-      const socket = socialSocketRef.current;
-      if (!socket || !socket.connected) {
-        resolve(false);
-        return;
-      }
-      socket.emit('friend:request', { toUserId }, (res?: { ok?: boolean }) => {
-        resolve(res?.ok !== false);
-      });
-      // Fallback if server doesn't ack
-      setTimeout(() => resolve(true), 600);
-    });
+  const handleSendFriendRequest = useCallback(async (toUserId: string): Promise<boolean> => {
+    const ack = await emitWithAck<{ ok?: boolean }>(
+      socialSocketRef.current,
+      'friend:request',
+      { toUserId },
+      8000
+    );
+    if (!ack.ok) return false;
+    return ack.data?.ok === true;
   }, []);
 
   const handleRespondFriendRequest = useCallback(
@@ -1084,64 +1089,61 @@ export default function App() {
   // =========================================================================
 
   const handleCreateServer = useCallback(
-    (
+    async (
       name: string,
       password?: string
     ): Promise<{ ok: boolean; error?: string; server?: FixedServer }> => {
-      return new Promise((resolve) => {
-        const socket = socialSocketRef.current;
-        if (!socket || !socket.connected) {
-          resolve({ ok: false, error: 'Sem conexão com o servidor.' });
-          return;
-        }
-        socket.emit(
-          'server:create',
-          {
-            name,
-            password,
-            ownerId: userProfileRef.current.id,
-            ownerName: userProfileRef.current.name,
-          },
-          (res?: {
-            ok?: boolean;
-            error?: string;
-            server?: FixedServer;
-            messages?: ChatMessage[];
-            voiceParticipants?: Participant[];
-            members?: PublicUser[];
-          }) => {
-            if (!res?.ok || !res.server) {
-              resolve({ ok: false, error: res?.error || 'Erro ao criar servidor.' });
-              return;
-            }
-            const srv = res.server;
-            upsertServer(srv);
-            setServerMessages((prev) => ({
-              ...prev,
-              [srv.id]: Array.isArray(res.messages) ? res.messages : [],
-            }));
-            setServerVoiceParticipants((prev) => ({
-              ...prev,
-              [srv.id]: Array.isArray(res.voiceParticipants) ? res.voiceParticipants : [],
-            }));
-            setServerMembers((prev) => ({
-              ...prev,
-              [srv.id]: Array.isArray(res.members) ? res.members : [],
-            }));
-            setServerClearedNotice((prev) => ({ ...prev, [srv.id]: null }));
-            setActiveRoomConfig(null);
-            setActiveServerId(srv.id);
-            setServerActiveChannel('text');
-            resolve({ ok: true, server: srv });
-          }
-        );
-      });
+      const ack = await emitWithAck<{
+        ok?: boolean;
+        error?: string;
+        server?: FixedServer;
+        messages?: ChatMessage[];
+        voiceParticipants?: Participant[];
+        members?: PublicUser[];
+      }>(
+        socialSocketRef.current,
+        'server:create',
+        {
+          name,
+          password,
+          ownerName: userProfileRef.current.name,
+        },
+        8000
+      );
+
+      if (!ack.ok) {
+        return { ok: false, error: ack.error };
+      }
+
+      const res = ack.data;
+      if (!res?.ok || !res.server) {
+        return { ok: false, error: res?.error || 'Erro ao criar servidor.' };
+      }
+      const srv = res.server;
+      upsertServer(srv);
+      setServerMessages((prev) => ({
+        ...prev,
+        [srv.id]: Array.isArray(res.messages) ? res.messages : [],
+      }));
+      setServerVoiceParticipants((prev) => ({
+        ...prev,
+        [srv.id]: Array.isArray(res.voiceParticipants) ? res.voiceParticipants : [],
+      }));
+      setServerMembers((prev) => ({
+        ...prev,
+        [srv.id]: Array.isArray(res.members) ? res.members : [],
+      }));
+      setServerClearedNotice((prev) => ({ ...prev, [srv.id]: null }));
+      setActiveRoomConfig(null);
+      setActiveServerId(srv.id);
+      setServerActiveChannel('text');
+      return { ok: true, server: srv };
     },
     [upsertServer]
   );
 
   const handleJoinServerByInvite = useCallback(
-    (
+    async (
       inviteInput: string,
       password?: string
     ): Promise<{
@@ -1151,82 +1153,77 @@ export default function App() {
       wrongPassword?: boolean;
       serverPreview?: { id: string; name: string; inviteCode: string };
     }> => {
-      return new Promise((resolve) => {
-        const inviteCode = extractInviteCode(inviteInput);
-        if (!inviteCode) {
-          resolve({ ok: false, error: 'Código de convite inválido.' });
-          return;
-        }
-        const socket = socialSocketRef.current;
-        if (!socket || !socket.connected) {
-          resolve({ ok: false, error: 'Sem conexão com o servidor.' });
-          return;
-        }
+      const inviteCode = extractInviteCode(inviteInput);
+      if (!inviteCode) {
+        return { ok: false, error: 'Código de convite inválido.' };
+      }
 
-        socket.emit(
-          'server:join-by-invite',
-          {
-            inviteCode,
-            password,
-            userId: userProfileRef.current.id,
-            userName: userProfileRef.current.name,
-          },
-          (res?: {
-            ok?: boolean;
-            error?: string;
-            authRequired?: boolean;
-            wrongPassword?: boolean;
-            serverPreview?: { id: string; name: string; inviteCode: string };
-            server?: FixedServer;
-            messages?: ChatMessage[];
-            voiceParticipants?: Participant[];
-            members?: PublicUser[];
-          }) => {
-            if (!res?.ok) {
-              if (res?.authRequired && res.serverPreview) {
-                setPendingServerAuth({
-                  inviteCode: res.serverPreview.inviteCode,
-                  serverName: res.serverPreview.name,
-                  wrongPassword: Boolean(res.wrongPassword),
-                });
-                resolve({
-                  ok: false,
-                  authRequired: true,
-                  wrongPassword: res.wrongPassword,
-                  serverPreview: res.serverPreview,
-                });
-                return;
-              }
-              resolve({ ok: false, error: res?.error || 'Convite inválido.' });
-              return;
-            }
+      const ack = await emitWithAck<{
+        ok?: boolean;
+        error?: string;
+        authRequired?: boolean;
+        wrongPassword?: boolean;
+        serverPreview?: { id: string; name: string; inviteCode: string };
+        server?: FixedServer;
+        messages?: ChatMessage[];
+        voiceParticipants?: Participant[];
+        members?: PublicUser[];
+      }>(
+        socialSocketRef.current,
+        'server:join-by-invite',
+        {
+          inviteCode,
+          password,
+          userName: userProfileRef.current.name,
+        },
+        8000
+      );
 
-            if (res.server) {
-              const srv = res.server;
-              setPendingServerAuth(null);
-              setServerAuthPassword('');
-              upsertServer(srv);
-              setServerMessages((prev) => ({
-                ...prev,
-                [srv.id]: Array.isArray(res.messages) ? res.messages : [],
-              }));
-              setServerVoiceParticipants((prev) => ({
-                ...prev,
-                [srv.id]: Array.isArray(res.voiceParticipants) ? res.voiceParticipants : [],
-              }));
-              setServerMembers((prev) => ({
-                ...prev,
-                [srv.id]: Array.isArray(res.members) ? res.members : [],
-              }));
-              setServerClearedNotice((prev) => ({ ...prev, [srv.id]: null }));
-              setActiveRoomConfig(null);
-              setActiveServerId(srv.id);
-              setServerActiveChannel('text');
-            }
-            resolve({ ok: true });
-          }
-        );
-      });
+      if (!ack.ok) {
+        return { ok: false, error: ack.error };
+      }
+
+      const res = ack.data;
+      if (!res?.ok) {
+        if (res?.authRequired && res.serverPreview) {
+          setPendingServerAuth({
+            inviteCode: res.serverPreview.inviteCode,
+            serverName: res.serverPreview.name,
+            wrongPassword: Boolean(res.wrongPassword),
+          });
+          return {
+            ok: false,
+            authRequired: true,
+            wrongPassword: res.wrongPassword,
+            serverPreview: res.serverPreview,
+          };
+        }
+        return { ok: false, error: res?.error || 'Convite inválido.' };
+      }
+
+      if (res.server) {
+        const srv = res.server;
+        setPendingServerAuth(null);
+        setServerAuthPassword('');
+        upsertServer(srv);
+        setServerMessages((prev) => ({
+          ...prev,
+          [srv.id]: Array.isArray(res.messages) ? res.messages : [],
+        }));
+        setServerVoiceParticipants((prev) => ({
+          ...prev,
+          [srv.id]: Array.isArray(res.voiceParticipants) ? res.voiceParticipants : [],
+        }));
+        setServerMembers((prev) => ({
+          ...prev,
+          [srv.id]: Array.isArray(res.members) ? res.members : [],
+        }));
+        setServerClearedNotice((prev) => ({ ...prev, [srv.id]: null }));
+        setActiveRoomConfig(null);
+        setActiveServerId(srv.id);
+        setServerActiveChannel('text');
+      }
+      return { ok: true };
     },
     [upsertServer]
   );
@@ -1236,55 +1233,72 @@ export default function App() {
   }, [handleJoinServerByInvite]);
 
   const handleOpenServer = useCallback(
-    (srv: FixedServer) => {
+    async (srv: FixedServer) => {
       setActiveRoomConfig(null);
       setActiveServerId(srv.id);
       setServerActiveChannel('text');
 
-      const socket = socialSocketRef.current;
-      if (socket && socket.connected) {
-        socket.emit(
-          'server:subscribe',
-          {
-            serverId: srv.id,
-            userId: userProfileRef.current.id,
-            userName: userProfileRef.current.name,
-          },
-          (res?: {
-            ok?: boolean;
-            authRequired?: boolean;
-            serverPreview?: { id: string; name: string; inviteCode: string };
-            server?: FixedServer;
-            messages?: ChatMessage[];
-            voiceParticipants?: Participant[];
-            members?: PublicUser[];
-          }) => {
-            if (res?.authRequired && res.serverPreview) {
-              setPendingServerAuth({
-                inviteCode: res.serverPreview.inviteCode,
-                serverName: res.serverPreview.name,
-              });
-              return;
-            }
-            if (res?.ok && res.server) {
-              upsertServer(res.server);
-              setServerMessages((prev) => ({
-                ...prev,
-                [res.server!.id]: Array.isArray(res.messages) ? res.messages : [],
-              }));
-              setServerVoiceParticipants((prev) => ({
-                ...prev,
-                [res.server!.id]: Array.isArray(res.voiceParticipants)
-                  ? res.voiceParticipants
-                  : [],
-              }));
-              setServerMembers((prev) => ({
-                ...prev,
-                [res.server!.id]: Array.isArray(res.members) ? res.members : [],
-              }));
-            }
-          }
-        );
+      const ack = await emitWithAck<{
+        ok?: boolean;
+        authRequired?: boolean;
+        inviteRequired?: boolean;
+        error?: string;
+        serverPreview?: { id: string; name: string; inviteCode: string };
+        server?: FixedServer;
+        messages?: ChatMessage[];
+        voiceParticipants?: Participant[];
+        members?: PublicUser[];
+      }>(
+        socialSocketRef.current,
+        'server:subscribe',
+        {
+          serverId: srv.id,
+          userName: userProfileRef.current.name,
+        },
+        8000
+      );
+
+      if (!ack.ok) return;
+      const res = ack.data;
+
+      if (res?.authRequired && res.serverPreview) {
+        setPendingServerAuth({
+          inviteCode: res.serverPreview.inviteCode,
+          serverName: res.serverPreview.name,
+        });
+        return;
+      }
+
+      if (res?.inviteRequired) {
+        // User is no longer a member (or server requires fresh invite) — don't leave on blank screen
+        setServers((prev) => prev.filter((s) => s.id !== srv.id));
+        setActiveServerId((curr) => (curr === srv.id ? null : curr));
+        setVoiceServerId((curr) => (curr === srv.id ? null : curr));
+        if (srv.inviteCode) {
+          setPendingServerAuth({
+            inviteCode: srv.inviteCode,
+            serverName: srv.name,
+          });
+        }
+        return;
+      }
+
+      if (res?.ok && res.server) {
+        upsertServer(res.server);
+        setServerMessages((prev) => ({
+          ...prev,
+          [res.server!.id]: Array.isArray(res.messages) ? res.messages : [],
+        }));
+        setServerVoiceParticipants((prev) => ({
+          ...prev,
+          [res.server!.id]: Array.isArray(res.voiceParticipants)
+            ? res.voiceParticipants
+            : [],
+        }));
+        setServerMembers((prev) => ({
+          ...prev,
+          [res.server!.id]: Array.isArray(res.members) ? res.members : [],
+        }));
       }
     },
     [upsertServer]
@@ -1343,57 +1357,64 @@ export default function App() {
   );
 
   const handleUpdateServer = useCallback(
-    (
+    async (
       serverId: string,
       patch: { name?: string; password?: string; regenerateInvite?: boolean }
     ): Promise<{ ok: boolean; error?: string }> => {
-      return new Promise((resolve) => {
-        const socket = socialSocketRef.current;
-        if (!socket || !socket.connected) {
-          resolve({ ok: false, error: 'Sem conexão com o servidor.' });
-          return;
-        }
-        socket.emit(
-          'server:update',
-          { serverId, userId: userProfileRef.current.id, ...patch },
-          (res?: { ok?: boolean; error?: string; server?: FixedServer }) => {
-            if (!res?.ok || !res.server) {
-              resolve({ ok: false, error: res?.error || 'Erro ao atualizar.' });
-              return;
-            }
-            upsertServer(res.server);
-            resolve({ ok: true });
-          }
-        );
-      });
+      const ack = await emitWithAck<{ ok?: boolean; error?: string; server?: FixedServer }>(
+        socialSocketRef.current,
+        'server:update',
+        { serverId, ...patch },
+        8000
+      );
+      if (!ack.ok) return { ok: false, error: ack.error };
+      if (!ack.data?.ok || !ack.data.server) {
+        return { ok: false, error: ack.data?.error || 'Erro ao atualizar.' };
+      }
+      upsertServer(ack.data.server);
+      return { ok: true };
     },
     [upsertServer]
   );
 
   const handleDeleteServer = useCallback(
-    (serverId: string): Promise<{ ok: boolean; error?: string }> => {
-      return new Promise((resolve) => {
-        const socket = socialSocketRef.current;
-        if (!socket || !socket.connected) {
-          resolve({ ok: false, error: 'Sem conexão com o servidor.' });
-          return;
-        }
-        socket.emit(
-          'server:delete',
-          { serverId, userId: userProfileRef.current.id },
-          (res?: { ok?: boolean; error?: string }) => {
-            if (!res?.ok) {
-              resolve({ ok: false, error: res?.error || 'Erro ao excluir.' });
-              return;
-            }
-            setServers((prev) => prev.filter((s) => s.id !== serverId));
-            setActiveServerId((curr) => (curr === serverId ? null : curr));
-            setVoiceServerId((curr) => (curr === serverId ? null : curr));
-            setShowServerSettingsModal(false);
-            resolve({ ok: true });
-          }
-        );
-      });
+    async (serverId: string): Promise<{ ok: boolean; error?: string }> => {
+      const ack = await emitWithAck<{ ok?: boolean; error?: string }>(
+        socialSocketRef.current,
+        'server:delete',
+        { serverId },
+        8000
+      );
+      if (!ack.ok) return { ok: false, error: ack.error };
+      if (!ack.data?.ok) {
+        return { ok: false, error: ack.data?.error || 'Erro ao excluir.' };
+      }
+      setServers((prev) => prev.filter((s) => s.id !== serverId));
+      setActiveServerId((curr) => (curr === serverId ? null : curr));
+      setVoiceServerId((curr) => (curr === serverId ? null : curr));
+      setShowServerSettingsModal(false);
+      return { ok: true };
+    },
+    []
+  );
+
+  const handleLeaveServer = useCallback(
+    async (serverId: string): Promise<{ ok: boolean; error?: string }> => {
+      const ack = await emitWithAck<{ ok?: boolean; error?: string }>(
+        socialSocketRef.current,
+        'server:leave',
+        { serverId },
+        8000
+      );
+      if (!ack.ok) return { ok: false, error: ack.error };
+      if (!ack.data?.ok) {
+        return { ok: false, error: ack.data?.error || 'Erro ao sair do servidor.' };
+      }
+      setServers((prev) => prev.filter((s) => s.id !== serverId));
+      setActiveServerId((curr) => (curr === serverId ? null : curr));
+      setVoiceServerId((curr) => (curr === serverId ? null : curr));
+      setShowServerSettingsModal(false);
+      return { ok: true };
     },
     []
   );
@@ -1553,6 +1574,7 @@ export default function App() {
       <>
         <LoginScreen
           googleClientId={googleClientId}
+          googleDesktopClientId={googleDesktopClientId}
           onAuthenticated={handleAuthenticated}
         />
         {showSplash && (
@@ -1857,10 +1879,12 @@ export default function App() {
       {activeServer && (
         <ServerSettingsModal
           server={activeServer}
+          currentUserId={userProfile.id}
           isOpen={showServerSettingsModal}
           onClose={() => setShowServerSettingsModal(false)}
           onUpdateServer={(patch) => handleUpdateServer(activeServer.id, patch)}
           onDeleteServer={() => handleDeleteServer(activeServer.id)}
+          onLeaveServer={() => handleLeaveServer(activeServer.id)}
         />
       )}
 

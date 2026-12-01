@@ -175,10 +175,59 @@ export function saveServers(servers: FixedServer[], userId?: string): void {
 
 export function buildInviteLink(inviteCode: string): string {
   const clean = inviteCode.trim().toUpperCase();
-  if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
+  const configuredBase = (import.meta.env.VITE_APP_URL || '').trim().replace(/\/+$/, '');
+  if (configuredBase) {
+    return `${configuredBase}/?invite=${clean}`;
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.location?.origin?.startsWith('http') &&
+    !window.location.origin.includes('tauri.localhost')
+  ) {
     return `${window.location.origin}/?invite=${clean}`;
   }
   return `kave://invite/${clean}`;
+}
+
+export interface AckSocketLike {
+  connected: boolean;
+  emit: (event: string, payload: unknown, cb: (res?: unknown) => void) => void;
+}
+
+/**
+ * Emits a Socket.IO event expecting an acknowledgement with a guaranteed timeout,
+ * preventing modals and buttons from hanging indefinitely on network drops.
+ */
+export function emitWithAck<T = Record<string, unknown>>(
+  socket: AckSocketLike | null | undefined,
+  event: string,
+  payload: unknown,
+  timeoutMs = 8000
+): Promise<{ ok: true; data: T } | { ok: false; error: string; timedOut?: boolean }> {
+  return new Promise((resolve) => {
+    if (!socket || !socket.connected) {
+      resolve({ ok: false, error: 'Sem conexão com o servidor.' });
+      return;
+    }
+
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        ok: false,
+        timedOut: true,
+        error: 'Tempo limite excedido ao comunicar com o servidor.',
+      });
+    }, timeoutMs);
+
+    socket.emit(event, payload, (res?: unknown) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve({ ok: true, data: (res ?? {}) as T });
+    });
+  });
 }
 
 export function extractInviteCode(input: string): string {
