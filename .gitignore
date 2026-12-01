@@ -10,11 +10,16 @@ build/
 *.tsbuildinfo
 client/src-tauri/target/
 
-# Variáveis de ambiente
+# Variáveis de ambiente e chaves privadas
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
+!**/.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.keystore
 
 # Dados locais em runtime
 server/data/
