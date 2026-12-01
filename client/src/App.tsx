@@ -617,6 +617,31 @@ export default function App() {
       setVoiceServerId((curr) => (curr === payload.serverId ? null : curr));
     });
 
+    const handleModerationRemoval = (
+      payload: { serverId: string; serverName?: string; reason?: string },
+      banned: boolean
+    ) => {
+      if (!payload?.serverId) return;
+      setServers((prev) => prev.filter((s) => s.id !== payload.serverId));
+      setActiveServerId((curr) => (curr === payload.serverId ? null : curr));
+      setVoiceServerId((curr) => (curr === payload.serverId ? null : curr));
+      const label = payload.serverName || 'o servidor';
+      const reasonSuffix = payload.reason ? ` Motivo: ${payload.reason}` : '';
+      window.alert(
+        banned
+          ? `Você foi banido de ${label}.${reasonSuffix}`
+          : `Você foi expulso de ${label}.${reasonSuffix}`
+      );
+    };
+
+    socket.on('server:kicked', (payload: { serverId: string; serverName?: string; reason?: string }) => {
+      handleModerationRemoval(payload, false);
+    });
+
+    socket.on('server:banned', (payload: { serverId: string; serverName?: string; reason?: string }) => {
+      handleModerationRemoval(payload, true);
+    });
+
     socket.on(
       'social:presence',
       (payload: { userId?: string; id?: string; online: boolean; lastSeen?: number }) => {
@@ -1424,6 +1449,32 @@ export default function App() {
     setActiveServerId((curr) => (curr === serverId ? null : curr));
   }, []);
 
+  const handleKickServerMember = useCallback(
+    async (serverId: string, targetUserId: string): Promise<{ ok: boolean; error?: string }> => {
+      const ack = await emitWithAck<{ ok?: boolean; error?: string }>(
+        socialSocketRef.current,
+        'server:kick',
+        { serverId, targetUserId }
+      );
+      if (!ack.ok) return { ok: false, error: ack.error };
+      return { ok: Boolean(ack.data?.ok), error: ack.data?.error };
+    },
+    []
+  );
+
+  const handleBanServerMember = useCallback(
+    async (serverId: string, targetUserId: string): Promise<{ ok: boolean; error?: string }> => {
+      const ack = await emitWithAck<{ ok?: boolean; error?: string }>(
+        socialSocketRef.current,
+        'server:ban',
+        { serverId, targetUserId }
+      );
+      if (!ack.ok) return { ok: false, error: ack.error };
+      return { ok: Boolean(ack.data?.ok), error: ack.data?.error };
+    },
+    []
+  );
+
   const handleSubmitServerAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pendingServerAuth) return;
@@ -1840,6 +1891,8 @@ export default function App() {
               setActiveServerId(null);
             }}
             onSendFriendRequest={handleSendFriendRequest}
+            onKickMember={(targetUserId) => handleKickServerMember(activeServer.id, targetUserId)}
+            onBanMember={(targetUserId) => handleBanServerMember(activeServer.id, targetUserId)}
           />
         )}
       </div>

@@ -1,19 +1,48 @@
 import express from 'express';
 import http from 'http';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
 import { createRemoteJWKSet, jwtVerify, SignJWT } from 'jose';
+import { AccessToken } from 'livekit-server-sdk';
+import {
+  initDb,
+  getDbMode,
+  loadAllState,
+  persistUser,
+  persistServer,
+  persistServerMember,
+  removeServerMemberFromDb,
+  persistServerBan,
+  removeServerFromDb,
+  persistPendingEvent,
+  clearPendingEventsInDb,
+  closeDb,
+} from './db.js';
+import {
+  initStorage,
+  getStorageMode,
+  LOCAL_UPLOADS_DIR,
+  createPresignedImageUpload,
+  storeImageBuffer,
+} from './storage.js';
+import {
+  hashPassword,
+  verifyPassword,
+  checkPasswordBackoff,
+  recordPasswordFailure,
+  clearPasswordFailure,
+  createSocketRateLimiter,
+  sanitizeUploadedImageUrl,
+} from './security.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.join(__dirname, 'data');
-const SERVERS_FILE = path.join(DATA_DIR, 'servers.json');
-const USERS_FILE = path.join(DATA_DIR, 'users.json');
-const PENDING_QUEUES_FILE = path.join(DATA_DIR, 'pending_queues.json');
 
 // Lightweight .env loader (no extra dependency)
 const envPath = path.join(__dirname, '.env');
@@ -63,6 +92,16 @@ const DEFAULT_STUN_SERVERS = [
 ];
 const TURN_TTL_SEC = Math.min(86400, Math.max(300, Number(process.env.TURN_TTL_SEC) || 43200));
 const MAX_ROOM_PARTICIPANTS = 10;
+
+// Optional LiveKit SFU for 6-10 person calls
+const LIVEKIT_URL = (process.env.LIVEKIT_URL || '').trim();
+const LIVEKIT_API_KEY = (process.env.LIVEKIT_API_KEY || '').trim();
+const LIVEKIT_API_SECRET = (process.env.LIVEKIT_API_SECRET || '').trim();
+const LIVEKIT_ENABLED = Boolean(LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET);
+const LIVEKIT_SFU_THRESHOLD = Math.max(
+  2,
+  Math.min(10, Number(process.env.LIVEKIT_SFU_THRESHOLD || 6) || 6)
+);
 
 const RAW_JWT_SECRET = (process.env.JWT_SECRET || '').trim();
 if (isProd && RAW_JWT_SECRET.length < 32) {
@@ -124,22 +163,14 @@ const corsOriginValidator = (origin, callback) => {
   }
 };
 
-const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
-const MAX_IMAGE_DATA_URL_LEN = 4_500_000;
-
-function sanitizeImageDataUrl(value) {
-  if (typeof value !== 'string') return undefined;
-  if (value.length > MAX_IMAGE_DATA_URL_LEN) return undefined;
-  return SAFE_IMAGE_DATA_URL_RE.test(value) ? value : undefined;
-}
-
 function sanitizeAvatarUrl(value) {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim().slice(0, 1024);
   if (!trimmed) return '';
+  if (/^\/api\/uploads\/[a-zA-Z0-9._-]+$/.test(trimmed)) return trimmed;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:') {
+    if (parsed.protocol === 'https:' && !/\.svg(\?.*)?$/i.test(parsed.pathname)) {
       return parsed.toString();
     }
   } catch {
@@ -164,77 +195,70 @@ function safeCb(cb, payload) {
 
 const app = express();
 app.disable('x-powered-by');
-if (isProd) {
+const trustProxyEnv = process.env.TRUST_PROXY;
+if (trustProxyEnv !== undefined && trustProxyEnv !== '') {
+  const num = Number(trustProxyEnv);
+  app.set('trust proxy', Number.isFinite(num) ? num : trustProxyEnv === 'true' ? 1 : false);
+} else if (isProd) {
   app.set('trust proxy', 1);
 }
+
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    contentSecurityPolicy: false,
+  })
+);
 app.use(
   cors({
     origin: corsOriginValidator,
     credentials: true,
   })
 );
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '100kb' }));
+
+const generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Muitas requisições. Aguarde um momento.' },
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Muitas tentativas de autenticação. Tente novamente em alguns minutos.' },
+});
+
+const uploadLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 25,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Limite de uploads atingido. Aguarde alguns minutos.' },
+});
+
+const rtcLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 40,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Limite de tokens RTC atingido. Aguarde um momento.' },
+});
+
+app.use(generalLimiter);
 
 // ============================================================================
-// Persistent Auth Users Store (server/data/users.json)
+// Persistent Auth Users Store (PostgreSQL via db.js, atomic JSON fallback)
 // ============================================================================
 
 const usersById = new Map();
 const usersByGoogleSub = new Map();
-
-/**
- * usersDirectory: Map<userId, { id, name, email, avatarUrl, sockets: Set<string>, lastSeen: number }>
- * Declared before loadUsersFromDisk() to avoid Temporal Dead Zone (TDZ) crashes on boot.
- */
 const usersDirectory = new Map();
-
-/**
- * pendingFriendRequests: Map<targetUserId, Set<fromUserId>>
- */
 const pendingFriendRequests = new Map();
-
-function loadUsersFromDisk() {
-  if (!fs.existsSync(USERS_FILE)) return;
-  try {
-    const raw = fs.readFileSync(USERS_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      throw new Error('users.json root is not an array');
-    }
-    for (const u of parsed) {
-      if (!u?.id || !u?.google_sub) continue;
-      usersById.set(u.id, u);
-      usersByGoogleSub.set(u.google_sub, u);
-      if (!usersDirectory.has(u.id)) {
-        usersDirectory.set(u.id, {
-          id: u.id,
-          name: String(u.name || 'Usuário').slice(0, 24),
-          email: String(u.email || '').toLowerCase(),
-          avatarUrl: sanitizeAvatarUrl(u.avatar_url || ''),
-          sockets: new Set(),
-          lastSeen: u.updated_at || u.created_at || Date.now(),
-        });
-      }
-    }
-  } catch (err) {
-    console.error('[kave-auth] FATAL: Failed to load users.json:', err.message);
-    process.exit(1);
-  }
-}
-
-function saveUsersToDisk() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    const serialized = Array.from(usersById.values());
-    fs.writeFileSync(USERS_FILE, JSON.stringify(serialized, null, 2), 'utf8');
-  } catch (err) {
-    console.error('[kave-auth] Failed to save users.json:', err.message);
-  }
-}
-
-loadUsersFromDisk();
 
 function toPublicAuthUser(user) {
   return {
@@ -349,7 +373,7 @@ async function verifyGoogleIdTokenAndIssueSession(credential, res) {
     user.updated_at = now;
   }
 
-  saveUsersToDisk();
+  persistUser(user, usersById);
 
   if (!usersDirectory.has(user.id)) {
     usersDirectory.set(user.id, {
@@ -385,7 +409,7 @@ async function verifyGoogleIdTokenAndIssueSession(credential, res) {
 }
 
 // POST /auth/google — Verify Google id_token via JWKS, upsert user by google_sub, issue 30d JWT cookie
-app.post('/auth/google', async (req, res) => {
+app.post('/auth/google', authLimiter, async (req, res) => {
   if (!GOOGLE_CLIENT_ID) {
     return res.status(503).json({
       error: 'GOOGLE_CLIENT_ID não configurado no servidor (.env).',
@@ -406,7 +430,7 @@ app.post('/auth/google', async (req, res) => {
 });
 
 // POST /auth/google/desktop — RFC 8252 OAuth Desktop code + PKCE exchange
-app.post('/auth/google/desktop', async (req, res) => {
+app.post('/auth/google/desktop', authLimiter, async (req, res) => {
   const desktopClientId = GOOGLE_DESKTOP_CLIENT_ID || GOOGLE_CLIENT_ID;
   if (!desktopClientId) {
     return res.status(503).json({
@@ -584,7 +608,7 @@ async function buildIceServersForUser(userId) {
   return { iceServers, ttl: TURN_TTL_SEC, hasTurn };
 }
 
-app.get('/rtc/ice-servers', async (req, res) => {
+app.get('/rtc/ice-servers', rtcLimiter, async (req, res) => {
   const user = await getAuthenticatedUser(req);
   if (!user) {
     return res.status(401).json({ error: 'Não autenticado.' });
@@ -592,6 +616,142 @@ app.get('/rtc/ice-servers', async (req, res) => {
   const config = await buildIceServersForUser(user.id);
   res.setHeader('Cache-Control', 'no-store');
   return res.json(config);
+});
+
+// ============================================================================
+// HTTP Authenticated Image Upload Routes (Cloudflare R2 / S3 or local fallback)
+// ============================================================================
+
+app.post('/api/uploads/presign', uploadLimiter, async (req, res) => {
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Autenticação necessária para enviar imagens.' });
+  }
+
+  const contentType = typeof req.body?.contentType === 'string' ? req.body.contentType.trim() : '';
+  const contentLength = Number(req.body?.contentLength || 0);
+
+  if (getStorageMode() !== 'r2') {
+    return res.json({ ok: true, mode: 'direct', uploadUrl: '/api/uploads/image' });
+  }
+
+  try {
+    const presigned = await createPresignedImageUpload({
+      userId: user.id,
+      contentType,
+      contentLength,
+    });
+    return res.json({ ok: true, mode: 'presigned', ...presigned });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || 'Parâmetros de upload inválidos.' });
+  }
+});
+
+app.post(
+  '/api/uploads/image',
+  uploadLimiter,
+  express.raw({
+    type: ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'application/octet-stream'],
+    limit: '5mb',
+  }),
+  async (req, res) => {
+    const user = await getAuthenticatedUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Autenticação necessária para enviar imagens.' });
+    }
+
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      return res.status(400).json({ error: 'Corpo da imagem ausente.' });
+    }
+
+    try {
+      const protocol = req.protocol || 'http';
+      const host = req.get('host');
+      const baseUrl = host ? `${protocol}://${host}` : '';
+      const stored = await storeImageBuffer({ buffer: buf, userId: user.id, baseUrl });
+      return res.json({ ok: true, url: stored.url, mime: stored.mime, bytes: stored.bytes });
+    } catch (err) {
+      return res.status(400).json({ error: err?.message || 'Falha ao processar imagem.' });
+    }
+  }
+);
+
+app.get('/api/uploads/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return res.status(400).end();
+  const fullPath = path.join(LOCAL_UPLOADS_DIR, filename);
+  if (!fullPath.startsWith(LOCAL_UPLOADS_DIR) || !fs.existsSync(fullPath)) {
+    return res.status(404).end();
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.setHeader('Content-Disposition', 'inline');
+  return res.sendFile(fullPath);
+});
+
+// ============================================================================
+// Optional LiveKit SFU Endpoints (6-10 user calls)
+// ============================================================================
+
+app.get('/rtc/sfu-config', (_req, res) => {
+  res.json({
+    enabled: LIVEKIT_ENABLED,
+    threshold: LIVEKIT_SFU_THRESHOLD,
+    url: LIVEKIT_ENABLED ? LIVEKIT_URL : null,
+  });
+});
+
+app.post('/rtc/livekit-token', rtcLimiter, async (req, res) => {
+  if (!LIVEKIT_ENABLED) {
+    return res.status(503).json({ ok: false, error: 'LiveKit SFU não configurado no servidor.' });
+  }
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ ok: false, error: 'Autenticação necessária.' });
+  }
+
+  const cleanRoomId = String(req.body?.roomId || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 32);
+  if (!cleanRoomId) {
+    return res.status(400).json({ ok: false, error: 'roomId inválido.' });
+  }
+
+  const linkedServerId = voiceRoomToServerId.get(cleanRoomId);
+  if (linkedServerId) {
+    const srv = fixedServers.get(linkedServerId);
+    if (!srv || srv.bannedUserIds.has(user.id) || !srv.memberUserIds.has(user.id)) {
+      return res.status(403).json({ ok: false, error: 'Sem permissão para esta sala.' });
+    }
+  }
+
+  try {
+    const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+      identity: user.id,
+      name: (req.body?.userName || user.name || 'Usuário').toString().trim().slice(0, 24),
+      ttl: '2h',
+    });
+    at.addGrant({
+      roomJoin: true,
+      room: cleanRoomId,
+      canPublish: true,
+      canSubscribe: true,
+      canPublishData: true,
+    });
+    const token = await at.toJwt();
+    return res.json({
+      ok: true,
+      url: LIVEKIT_URL,
+      token,
+      threshold: LIVEKIT_SFU_THRESHOLD,
+    });
+  } catch (err) {
+    console.error('[kave-livekit] Token generation failed:', err?.message || err);
+    return res.status(500).json({ ok: false, error: 'Falha ao gerar token LiveKit.' });
+  }
 });
 
 // POST /auth/logout — Clear session cookie
@@ -613,26 +773,22 @@ app.patch('/auth/onboarding', async (req, res) => {
   }
   user.onboarding_completed = true;
   user.updated_at = Date.now();
-  saveUsersToDisk();
+  persistUser(user, usersById);
   return res.json({ ok: true, user: toPublicAuthUser(user) });
 });
 
 app.get('/health', (_req, res) => {
-  let usersOnline = 0;
-  for (const u of usersDirectory.values()) {
-    if (u.sockets.size > 0) usersOnline++;
-  }
   res.json({
     ok: true,
-    rooms: rooms.size,
-    servers: fixedServers.size,
-    usersOnline,
+    db: getDbMode(),
+    storage: getStorageMode(),
+    sfu: LIVEKIT_ENABLED ? 'livekit' : 'p2p',
   });
 });
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  maxHttpBufferSize: 5e6,
+  maxHttpBufferSize: 256e3, // 256 KB max (images use HTTP/R2, never WS base64)
   cors: {
     origin: corsOriginValidator,
     methods: ['GET', 'POST'],
@@ -690,44 +846,8 @@ const socketRoomMap = new Map();
 const pendingQueues = new Map();
 const MAX_PENDING_QUEUE = 60;
 
-function loadPendingQueuesFromDisk() {
-  try {
-    if (!fs.existsSync(PENDING_QUEUES_FILE)) return;
-    const raw = fs.readFileSync(PENDING_QUEUES_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return;
-    for (const [uid, items] of Object.entries(parsed)) {
-      if (uid && Array.isArray(items) && items.length > 0) {
-        pendingQueues.set(uid, items.slice(-MAX_PENDING_QUEUE));
-      }
-    }
-  } catch (err) {
-    console.error('[kave] Failed to load pending_queues.json:', err.message);
-  }
-}
-
-function savePendingQueuesToDisk() {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const obj = {};
-    for (const [uid, items] of pendingQueues.entries()) {
-      if (Array.isArray(items) && items.length > 0) {
-        obj[uid] = items;
-      }
-    }
-    fs.writeFileSync(PENDING_QUEUES_FILE, JSON.stringify(obj), 'utf8');
-  } catch (err) {
-    console.error('[kave] Failed to save pending_queues.json:', err.message);
-  }
-}
-
-loadPendingQueuesFromDisk();
-
 /**
- * Fixed Servers (persistent metadata on disk, ephemeral messages cleared when voice empties)
- * fixedServers: Map<serverId, FixedServerRecord>
- * inviteIndex: Map<inviteCode, serverId>
- * voiceRoomToServerId: Map<voiceRoomId, serverId>
+ * Fixed Servers (PostgreSQL via db.js, atomic JSON fallback)
  */
 const fixedServers = new Map();
 const inviteIndex = new Map();
@@ -793,8 +913,13 @@ function upsertServerMember(srv, uid, fallbackName = '') {
   const prev = srv.members.get(uid);
   const hadId = srv.memberUserIds.has(uid);
   srv.memberUserIds.add(uid);
-  srv.members.set(uid, { id: uid, name, lastSeen });
-  return !hadId || !prev || prev.name !== name;
+  const memberObj = { id: uid, name, lastSeen };
+  srv.members.set(uid, memberObj);
+  if (!hadId || !prev || prev.name !== name) {
+    persistServerMember(srv.id, memberObj, fixedServers);
+    return true;
+  }
+  return false;
 }
 
 function broadcastServerMembers(srv) {
@@ -806,99 +931,66 @@ function broadcastServerMembers(srv) {
 
 function broadcastPresenceForUserServers(userId, updatedName) {
   if (!userId) return;
-  let dirty = false;
   for (const srv of fixedServers.values()) {
     if (srv.memberUserIds.has(userId)) {
       if (updatedName) {
-        const changed = upsertServerMember(srv, userId, updatedName);
-        if (changed) dirty = true;
+        upsertServerMember(srv, userId, updatedName);
       }
       broadcastServerMembers(srv);
     }
   }
-  if (dirty) saveServersToDisk();
 }
 
-function saveServersToDisk() {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const serializable = Array.from(fixedServers.values()).map((srv) => ({
-      id: srv.id,
-      inviteCode: srv.inviteCode,
-      name: srv.name,
-      password: srv.password,
-      ownerId: srv.ownerId,
-      voiceRoomId: srv.voiceRoomId,
-      voiceChannelName: srv.voiceChannelName,
-      textChannelName: srv.textChannelName,
-      createdAt: srv.createdAt,
-      memberUserIds: Array.from(srv.memberUserIds),
-      members: Array.from(srv.members.values()),
-    }));
-    fs.writeFileSync(SERVERS_FILE, JSON.stringify(serializable, null, 2), 'utf8');
-  } catch (err) {
-    console.error('[kave] Failed to persist servers.json:', err);
-  }
-}
-
-function loadServersFromDisk() {
-  try {
-    if (!fs.existsSync(SERVERS_FILE)) return;
-    const raw = fs.readFileSync(SERVERS_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return;
-
-    for (const item of parsed) {
-      if (!item?.id || !item?.inviteCode) continue;
-      const voiceRoomId = String(
-        item.voiceRoomId || `SRV_${String(item.id).replace(/[^A-Za-z0-9_-]/g, '')}`
-      ).toUpperCase();
-      const memberMap = new Map();
-      if (Array.isArray(item.members)) {
-        for (const m of item.members) {
-          if (m?.id) {
-            memberMap.set(String(m.id), {
-              id: String(m.id),
-              name: String(m.name || 'Membro').slice(0, 24),
-              lastSeen: Number(m.lastSeen) || Date.now(),
-            });
-          }
+function evictUserFromServer(srv, targetUserId, eventName, reason = '') {
+  const voiceRoom = rooms.get(srv.voiceRoomId);
+  if (voiceRoom) {
+    for (const [sid, participant] of Array.from(voiceRoom.participants.entries())) {
+      if (participant.userId === targetUserId) {
+        const s = io.sockets.sockets.get(sid);
+        voiceRoom.participants.delete(sid);
+        socketRoomMap.delete(sid);
+        if (s) {
+          s.leave(srv.voiceRoomId);
+          s.emit('room-closed', { roomId: srv.voiceRoomId, reason: eventName });
         }
+        io.to(srv.voiceRoomId).emit('user-left', { id: sid });
       }
-      const memberIds = new Set(Array.isArray(item.memberUserIds) ? item.memberUserIds : []);
-      if (item.ownerId) memberIds.add(String(item.ownerId));
-      for (const mid of memberIds) {
-        if (!memberMap.has(mid)) {
-          memberMap.set(mid, { id: mid, name: 'Membro', lastSeen: Number(item.createdAt) || Date.now() });
-        }
-      }
-
-      const srv = {
-        id: String(item.id),
-        inviteCode: String(item.inviteCode).toUpperCase(),
-        name: String(item.name || 'Servidor').slice(0, 32),
-        password: String(item.password || '').slice(0, 32),
-        ownerId: String(item.ownerId || ''),
-        voiceRoomId,
-        voiceChannelName: String(item.voiceChannelName || 'Voz Geral').slice(0, 32),
-        textChannelName: String(item.textChannelName || 'chat-geral').slice(0, 32),
-        createdAt: Number(item.createdAt) || Date.now(),
-        memberUserIds: memberIds,
-        members: memberMap,
-        voiceParticipants: new Map(),
-        messages: [],
-      };
-      fixedServers.set(srv.id, srv);
-      inviteIndex.set(srv.inviteCode, srv.id);
-      voiceRoomToServerId.set(srv.voiceRoomId, srv.id);
     }
-    console.log(`[kave] Loaded ${fixedServers.size} fixed server(s) from disk`);
-  } catch (err) {
-    console.error('[kave] Failed to load servers.json:', err);
+    if (voiceRoom.participants.size === 0) {
+      rooms.delete(srv.voiceRoomId);
+    } else if (!voiceRoom.participants.has(voiceRoom.hostId)) {
+      voiceRoom.hostId = voiceRoom.participants.keys().next().value;
+      io.to(voiceRoom.id).emit('room-updated', {
+        roomId: voiceRoom.id,
+        oldRoomId: voiceRoom.id,
+        roomName: voiceRoom.name,
+        hasPassword: Boolean(voiceRoom.password),
+        hostId: voiceRoom.hostId,
+      });
+    }
+    syncServerVoiceState(srv.voiceRoomId, { clearMessagesIfEmpty: true });
   }
+
+  const targetDir = usersDirectory.get(targetUserId);
+  if (targetDir && targetDir.sockets.size > 0) {
+    for (const sid of targetDir.sockets) {
+      io.sockets.sockets.get(sid)?.leave(`server:${srv.id}`);
+    }
+  }
+  deliverOrQueue(targetUserId, eventName, {
+    serverId: srv.id,
+    serverName: srv.name,
+    reason,
+  });
 }
 
-loadServersFromDisk();
+function getSocketClientIp(socket) {
+  const xff = socket.handshake.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return socket.handshake.address || 'unknown';
+}
 
 function syncServerVoiceState(voiceRoomId, { clearMessagesIfEmpty = false } = {}) {
   const serverId = voiceRoomToServerId.get(voiceRoomId);
@@ -954,12 +1046,14 @@ function deliverOrQueue(userId, event, payload) {
   if (queue.length > MAX_PENDING_QUEUE) {
     queue.shift();
   }
-  savePendingQueuesToDisk();
+  persistPendingEvent(userId, event, payload, pendingQueues, MAX_PENDING_QUEUE);
 }
 
 io.on('connection', (socket) => {
   const authUserId = socket.data.userId;
   let registeredUserId = authUserId;
+  const limiter = createSocketRateLimiter();
+  const clientIp = getSocketClientIp(socket);
 
   const safeOn = (event, handler) => {
     socket.on(event, (...args) => {
@@ -1008,6 +1102,7 @@ io.on('connection', (socket) => {
   };
 
   safeOn('join-room', (rawPayload) => {
+    if (!limiter.consume('join-room', 12, 30_000)) return;
     const payload = isPlainObject(rawPayload) ? rawPayload : {};
     const { roomId, roomName, password, userName, avatarUrl, muted = false, deafened = false } = payload;
     const cleanRoomId = String(roomId || '')
@@ -1021,9 +1116,23 @@ io.on('connection', (socket) => {
     const linkedServer = linkedServerId ? fixedServers.get(linkedServerId) : null;
 
     if (linkedServer) {
+      if (linkedServer.bannedUserIds.has(authUserId)) {
+        socket.emit('server:banned', {
+          serverId: linkedServer.id,
+          serverName: linkedServer.name,
+          reason: 'Você foi banido deste servidor.',
+        });
+        return;
+      }
       const isMember = linkedServer.memberUserIds.has(authUserId);
       if (!isMember) {
-        if (!linkedServer.password || String(password || '') !== linkedServer.password) {
+        const backoffKey = `room:${clientIp}:${cleanRoomId}`;
+        const backoff = checkPasswordBackoff(backoffKey);
+        const check = linkedServer.password
+          ? verifyPassword(password, linkedServer.password)
+          : { valid: false, needsRehash: false };
+        if (backoff.blocked || !linkedServer.password || !check.valid) {
+          if (password && linkedServer.password) recordPasswordFailure(backoffKey);
           socket.emit('room-auth-required', {
             roomId: cleanRoomId,
             roomName: linkedServer.name,
@@ -1031,16 +1140,28 @@ io.on('connection', (socket) => {
           });
           return;
         }
+        clearPasswordFailure(backoffKey);
+        if (check.needsRehash) {
+          linkedServer.password = hashPassword(password);
+          persistServer(linkedServer, fixedServers);
+        }
       }
     } else if (rooms.has(cleanRoomId)) {
       const existingRoom = rooms.get(cleanRoomId);
-      if (existingRoom.password && String(password || '') !== existingRoom.password) {
-        socket.emit('room-auth-required', {
-          roomId: cleanRoomId,
-          roomName: existingRoom.name,
-          wrongPassword: Boolean(password),
-        });
-        return;
+      if (existingRoom.password) {
+        const backoffKey = `room:${clientIp}:${cleanRoomId}`;
+        const backoff = checkPasswordBackoff(backoffKey);
+        const check = verifyPassword(password, existingRoom.password);
+        if (backoff.blocked || !check.valid) {
+          if (password) recordPasswordFailure(backoffKey);
+          socket.emit('room-auth-required', {
+            roomId: cleanRoomId,
+            roomName: existingRoom.name,
+            wrongPassword: Boolean(password),
+          });
+          return;
+        }
+        clearPasswordFailure(backoffKey);
       }
     }
 
@@ -1069,7 +1190,7 @@ io.on('connection', (socket) => {
           : String(roomName || '').trim().slice(0, 32) || ('Sala #' + cleanRoomId),
         password: linkedServer
           ? linkedServer.password
-          : String(password || '').trim().slice(0, 32),
+          : hashPassword(String(password || '').trim().slice(0, 32)),
         hostId: socket.id,
         participants: new Map(),
         messages: [],
@@ -1114,6 +1235,11 @@ io.on('connection', (socket) => {
       selfId: socket.id,
       participants: existingParticipants,
       messages: room.messages,
+      sfu: {
+        enabled: LIVEKIT_ENABLED,
+        threshold: LIVEKIT_SFU_THRESHOLD,
+        url: LIVEKIT_ENABLED ? LIVEKIT_URL : null,
+      },
     });
 
     // Notify existing participants
@@ -1180,7 +1306,7 @@ io.on('connection', (socket) => {
       room.name = String(name).trim().slice(0, 32) || ('Sala #' + room.id);
     }
     if (password !== undefined) {
-      room.password = String(password).trim().slice(0, 32);
+      room.password = hashPassword(String(password).trim().slice(0, 32));
     }
 
     io.to(room.id).emit('room-updated', {
@@ -1348,7 +1474,7 @@ io.on('connection', (socket) => {
         socket.emit(item.event, item.payload);
       }
       pendingQueues.delete(cleanId);
-      savePendingQueuesToDisk();
+      clearPendingEventsInDb(cleanId, pendingQueues);
     }
 
     io.emit('social:presence', { userId: cleanId, online: true });
@@ -1495,7 +1621,7 @@ io.on('connection', (socket) => {
     const { conversationId, type, recipientIds, text, imageUrl, conversationName, members } = payload;
     const sender = usersDirectory.get(authUserId);
     const cleanText = String(text || '').trim().slice(0, 1000);
-    const cleanImageUrl = sanitizeImageDataUrl(imageUrl);
+    const cleanImageUrl = sanitizeUploadedImageUrl(imageUrl);
     if (!sender || typeof conversationId !== 'string' || !conversationId.trim() || (!cleanText && !cleanImageUrl)) {
       safeCb(cb, { ok: false, error: 'Mensagem inválida.' });
       return;
@@ -1559,7 +1685,7 @@ io.on('connection', (socket) => {
       id,
       inviteCode,
       name: cleanName,
-      password: String(payload.password || '').trim().slice(0, 32),
+      password: hashPassword(String(payload.password || '').trim().slice(0, 32)),
       ownerId: uid,
       voiceRoomId,
       voiceChannelName: 'Voz Geral',
@@ -1567,15 +1693,15 @@ io.on('connection', (socket) => {
       createdAt: Date.now(),
       memberUserIds: new Set([uid]),
       members: new Map(),
+      bannedUserIds: new Set(),
       voiceParticipants: new Map(),
       messages: [],
     };
-    upsertServerMember(srv, uid, ownerName);
-
     fixedServers.set(srv.id, srv);
     inviteIndex.set(srv.inviteCode, srv.id);
     voiceRoomToServerId.set(srv.voiceRoomId, srv.id);
-    saveServersToDisk();
+    persistServer(srv, fixedServers);
+    upsertServerMember(srv, uid, ownerName);
 
     socket.join(`server:${srv.id}`);
     safeCb(cb, {
@@ -1606,20 +1732,36 @@ io.on('connection', (socket) => {
     }
 
     const uid = authUserId;
+    if (srv.bannedUserIds.has(uid)) {
+      safeCb(cb, { ok: false, error: 'Você foi banido deste servidor.' });
+      return;
+    }
     const alreadyMember = srv.memberUserIds.has(uid);
 
-    if (srv.password && !alreadyMember && String(payload.password || '') !== srv.password) {
-      safeCb(cb, {
-        ok: false,
-        authRequired: true,
-        wrongPassword: Boolean(payload.password),
-        serverPreview: {
-          id: '',
-          name: srv.name,
-          inviteCode: srv.inviteCode,
-        },
-      });
-      return;
+    if (srv.password && !alreadyMember) {
+      const backoffKey = `srv:${clientIp}:${srv.id}`;
+      const backoff = checkPasswordBackoff(backoffKey);
+      const check = verifyPassword(payload.password, srv.password);
+      if (backoff.blocked || !check.valid) {
+        if (payload.password) recordPasswordFailure(backoffKey);
+        safeCb(cb, {
+          ok: false,
+          authRequired: true,
+          wrongPassword: Boolean(payload.password),
+          error: backoff.blocked ? 'Muitas tentativas incorretas. Aguarde alguns segundos.' : undefined,
+          serverPreview: {
+            id: '',
+            name: srv.name,
+            inviteCode: srv.inviteCode,
+          },
+        });
+        return;
+      }
+      clearPasswordFailure(backoffKey);
+      if (check.needsRehash) {
+        srv.password = hashPassword(payload.password);
+        persistServer(srv, fixedServers);
+      }
     }
 
     const userName =
@@ -1628,7 +1770,6 @@ io.on('connection', (socket) => {
         : usersDirectory.get(uid)?.name || usersById.get(uid)?.name || 'Usuário';
 
     if (upsertServerMember(srv, uid, userName)) {
-      saveServersToDisk();
       broadcastServerMembers(srv);
     }
 
@@ -1650,6 +1791,10 @@ io.on('connection', (socket) => {
       return;
     }
 
+    if (srv.bannedUserIds.has(authUserId)) {
+      safeCb(cb, { ok: false, error: 'Você foi banido deste servidor.' });
+      return;
+    }
     if (!srv.memberUserIds.has(authUserId)) {
       safeCb(cb, {
         ok: false,
@@ -1731,7 +1876,7 @@ io.on('connection', (socket) => {
     }
 
     const cleanText = String(text || '').trim().slice(0, 1000);
-    const cleanImageUrl = sanitizeImageDataUrl(imageUrl);
+    const cleanImageUrl = sanitizeUploadedImageUrl(imageUrl);
     if (!cleanText && !cleanImageUrl) {
       safeCb(cb, { ok: false, error: 'Mensagem ou imagem inválida.' });
       return;
@@ -1790,7 +1935,7 @@ io.on('connection', (socket) => {
       if (cleanName) srv.name = cleanName;
     }
     if (password !== undefined) {
-      srv.password = String(password).trim().slice(0, 32);
+      srv.password = hashPassword(String(password).trim().slice(0, 32));
     }
     if (regenerateInvite) {
       inviteIndex.delete(srv.inviteCode);
@@ -1798,10 +1943,72 @@ io.on('connection', (socket) => {
       inviteIndex.set(srv.inviteCode, srv.id);
     }
 
-    saveServersToDisk();
+    persistServer(srv, fixedServers);
     const publicSrv = toPublicServer(srv);
     io.to(`server:${srv.id}`).emit('server:updated', { server: publicSrv });
     safeCb(cb, { ok: true, server: publicSrv });
+  });
+
+  // Moderation: Kick member (removes from members & voice; can rejoin via invite)
+  safeOn('server:kick', (rawPayload, cb) => {
+    if (!limiter.consume('server:mod', 15, 60_000)) {
+      safeCb(cb, { ok: false, error: 'Muitas ações de moderação seguidas.' });
+      return;
+    }
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
+    const targetId = String(payload.targetUserId || '').trim();
+    if (!srv) {
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+    if (!srv.ownerId || authUserId !== srv.ownerId) {
+      safeCb(cb, { ok: false, error: 'Apenas o dono do servidor pode expulsar membros.' });
+      return;
+    }
+    if (!targetId || targetId === srv.ownerId) {
+      safeCb(cb, { ok: false, error: 'Alvo inválido.' });
+      return;
+    }
+    srv.memberUserIds.delete(targetId);
+    srv.members.delete(targetId);
+    removeServerMemberFromDb(srv.id, targetId, fixedServers);
+    const cleanReason = String(payload.reason || '').trim().slice(0, 160);
+    evictUserFromServer(srv, targetId, 'server:kicked', cleanReason);
+    broadcastServerMembers(srv);
+    safeCb(cb, { ok: true, targetUserId: targetId });
+  });
+
+  // Moderation: Ban member (persisted ban list checked on invite, subscribe, chat, voice)
+  safeOn('server:ban', (rawPayload, cb) => {
+    if (!limiter.consume('server:mod', 15, 60_000)) {
+      safeCb(cb, { ok: false, error: 'Muitas ações de moderação seguidas.' });
+      return;
+    }
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
+    const targetId = String(payload.targetUserId || '').trim();
+    if (!srv) {
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+    if (!srv.ownerId || authUserId !== srv.ownerId) {
+      safeCb(cb, { ok: false, error: 'Apenas o dono do servidor pode banir membros.' });
+      return;
+    }
+    if (!targetId || targetId === srv.ownerId) {
+      safeCb(cb, { ok: false, error: 'Alvo inválido.' });
+      return;
+    }
+    srv.memberUserIds.delete(targetId);
+    srv.members.delete(targetId);
+    srv.bannedUserIds.add(targetId);
+    const cleanReason = String(payload.reason || '').trim().slice(0, 160);
+    removeServerMemberFromDb(srv.id, targetId, fixedServers);
+    persistServerBan(srv.id, targetId, authUserId, cleanReason, fixedServers);
+    evictUserFromServer(srv, targetId, 'server:banned', cleanReason);
+    broadcastServerMembers(srv);
+    safeCb(cb, { ok: true, targetUserId: targetId });
   });
 
   safeOn('server:leave', (rawPayload, cb) => {
@@ -1809,6 +2016,10 @@ io.on('connection', (socket) => {
     const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
     if (!srv) {
       safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+    if (srv.bannedUserIds.has(authUserId)) {
+      safeCb(cb, { ok: false, error: 'Você foi banido deste servidor.' });
       return;
     }
     if (!srv.memberUserIds.has(authUserId)) {
@@ -1825,7 +2036,7 @@ io.on('connection', (socket) => {
 
     srv.memberUserIds.delete(authUserId);
     srv.members.delete(authUserId);
-    saveServersToDisk();
+    removeServerMemberFromDb(srv.id, authUserId, fixedServers);
 
     // Kick all sockets of this user from the server's text and voice rooms
     const userDir = usersDirectory.get(authUserId);
@@ -1886,7 +2097,7 @@ io.on('connection', (socket) => {
     fixedServers.delete(srv.id);
     inviteIndex.delete(srv.inviteCode);
     voiceRoomToServerId.delete(srv.voiceRoomId);
-    saveServersToDisk();
+    removeServerFromDb(srv.id, fixedServers);
 
     io.to(`server:${srv.id}`).emit('server:deleted', { serverId: srv.id });
     io.socketsLeave(`server:${srv.id}`);
@@ -1895,6 +2106,7 @@ io.on('connection', (socket) => {
 
   safeOn('leave-room', handleLeave);
   socket.on('disconnect', () => {
+    limiter.clear();
     handleLeave();
     if (registeredUserId) {
       const user = usersDirectory.get(registeredUserId);
@@ -1915,7 +2127,110 @@ io.on('connection', (socket) => {
   });
 });
 
-const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log(`[kave] Server listening on http://localhost:${PORT}`);
+async function bootstrap() {
+  initStorage();
+  await initDb();
+
+  const { users, servers, pendingQueues: loadedQueues } = await loadAllState();
+
+  for (const u of users) {
+    usersById.set(u.id, u);
+    usersByGoogleSub.set(u.google_sub, u);
+    usersDirectory.set(u.id, {
+      id: u.id,
+      name: String(u.name || 'Usuário').slice(0, 24),
+      email: String(u.email || '').toLowerCase(),
+      avatarUrl: sanitizeAvatarUrl(u.avatar_url || ''),
+      sockets: new Set(),
+      lastSeen: u.updated_at || u.created_at || Date.now(),
+    });
+  }
+
+  for (const item of servers) {
+    const voiceRoomId = String(
+      item.voiceRoomId || `SRV_${String(item.id).replace(/[^A-Za-z0-9_-]/g, '')}`
+    ).toUpperCase();
+    const memberMap = new Map();
+    if (Array.isArray(item.members)) {
+      for (const m of item.members) {
+        if (m?.id) {
+          memberMap.set(String(m.id), {
+            id: String(m.id),
+            name: String(m.name || 'Membro').slice(0, 24),
+            lastSeen: Number(m.lastSeen) || Date.now(),
+          });
+        }
+      }
+    }
+    const memberIds = new Set(Array.isArray(item.memberUserIds) ? item.memberUserIds : []);
+    if (item.ownerId) memberIds.add(String(item.ownerId));
+    for (const mid of memberIds) {
+      if (!memberMap.has(mid)) {
+        memberMap.set(mid, {
+          id: mid,
+          name: 'Membro',
+          lastSeen: Number(item.createdAt) || Date.now(),
+        });
+      }
+    }
+
+    const srv = {
+      id: String(item.id),
+      inviteCode: String(item.inviteCode).toUpperCase(),
+      name: String(item.name || 'Servidor').slice(0, 32),
+      password: String(item.password || ''),
+      ownerId: String(item.ownerId || ''),
+      voiceRoomId,
+      voiceChannelName: String(item.voiceChannelName || 'Voz Geral').slice(0, 32),
+      textChannelName: String(item.textChannelName || 'chat-geral').slice(0, 32),
+      createdAt: Number(item.createdAt) || Date.now(),
+      memberUserIds: memberIds,
+      members: memberMap,
+      bannedUserIds: new Set(Array.isArray(item.bannedUserIds) ? item.bannedUserIds : []),
+      voiceParticipants: new Map(),
+      messages: [],
+    };
+    fixedServers.set(srv.id, srv);
+    inviteIndex.set(srv.inviteCode, srv.id);
+    voiceRoomToServerId.set(srv.voiceRoomId, srv.id);
+  }
+
+  for (const [uid, items] of loadedQueues.entries()) {
+    pendingQueues.set(uid, items.slice(-MAX_PENDING_QUEUE));
+  }
+
+  console.log(
+    `[kave] State hydrated (${getDbMode()}): ${usersById.size} user(s), ${fixedServers.size} server(s).`
+  );
+
+  const PORT = process.env.PORT || 3001;
+  server.listen(PORT, () => {
+    console.log(
+      `[kave] Server listening on http://localhost:${PORT} (db=${getDbMode()}, storage=${getStorageMode()}, sfu=${LIVEKIT_ENABLED ? 'livekit' : 'p2p'})`
+    );
+  });
+}
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[kave] Received ${signal}. Closing server gracefully...`);
+  io.close();
+  server.close(async () => {
+    await closeDb();
+    process.exit(0);
+  });
+  setTimeout(async () => {
+    await closeDb();
+    process.exit(0);
+  }, 5000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+bootstrap().catch((err) => {
+  console.error('[kave] Fatal error during server bootstrap:', err);
+  process.exit(1);
 });

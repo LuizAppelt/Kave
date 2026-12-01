@@ -51,7 +51,7 @@ export function ServerRail({
         >
           <KaveCubeIcon size={24} />
           {unreadDirectCount > 0 && (
-            <span className="absolute -bottom-1 -right-1 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[10px] font-bold text-white ring-4 ring-[var(--kave-userbar)]">
+            <span className="absolute -bottom-1 -right-1 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[var(--kave-primary)] px-1 text-[10px] font-bold text-[var(--kave-primary-fg)] ring-4 ring-[var(--kave-userbar)]">
               {unreadDirectCount > 99 ? '99+' : unreadDirectCount}
             </span>
           )}
@@ -86,7 +86,7 @@ export function ServerRail({
                 title={srv.name}
                 className={`relative flex h-12 w-12 items-center justify-center text-[13px] font-bold uppercase cursor-pointer ${anim} ${
                   isActive
-                    ? 'rounded-2xl bg-[var(--kave-primary)] text-white'
+                    ? 'rounded-2xl bg-[var(--kave-primary)] text-[var(--kave-primary-fg)]'
                     : `rounded-[24px] hover:rounded-2xl ${avatarClass}`
                 }`}
               >

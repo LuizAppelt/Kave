@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Ban,
   Check,
   ChevronDown,
   Crown,
@@ -22,6 +23,7 @@ import {
   Settings2,
   Smile,
   Trash2,
+  UserMinus,
   UserPlus,
   Users,
   Volume2,
@@ -162,7 +164,7 @@ export function UserVoiceDock({
               }
               className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer ${
                 voiceControls.sharingScreen
-                  ? 'bg-[var(--kave-primary)] text-white'
+                  ? 'bg-[var(--kave-primary)] text-[var(--kave-primary-fg)]'
                   : 'text-[var(--kave-muted)] hover:bg-[var(--kave-surface)] hover:text-[var(--kave-text)]'
               }`}
             >
@@ -374,7 +376,7 @@ export function ServerChannelSidebar({
             <button
               type="button"
               onClick={handleCopyInvite}
-              className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-xs font-medium text-[var(--kave-primary)] hover:bg-[var(--kave-primary)] hover:text-white transition-colors cursor-pointer"
+              className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-xs font-medium text-[var(--kave-primary)] hover:bg-[var(--kave-primary)] hover:text-[var(--kave-primary-fg)] transition-colors cursor-pointer"
             >
               <span>{inviteCopied ? 'Link copiado!' : 'Convidar pessoas'}</span>
               {inviteCopied ? (
@@ -905,6 +907,8 @@ interface ServerMembersSidebarProps {
   onCloseMobile?: () => void;
   onOpenDmWithFriend: (friend: PublicUser) => void;
   onSendFriendRequest: (toUserId: string) => Promise<boolean>;
+  onKickMember?: (targetUserId: string) => Promise<{ ok: boolean; error?: string }>;
+  onBanMember?: (targetUserId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export function ServerMembersSidebar({
@@ -917,6 +921,8 @@ export function ServerMembersSidebar({
   onCloseMobile,
   onOpenDmWithFriend,
   onSendFriendRequest,
+  onKickMember,
+  onBanMember,
 }: ServerMembersSidebarProps) {
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [sentRequestIds, setSentRequestIds] = useState<Record<string, boolean>>({});
@@ -982,31 +988,68 @@ export function ServerMembersSidebar({
         </button>
 
         {isExpanded && (
-          <div className="mx-2 flex items-center gap-1.5 rounded-md bg-[var(--kave-userbar)] p-1.5">
-            {isFriend ? (
-              <button
-                type="button"
-                onClick={() => onOpenDmWithFriend(member)}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-semibold bg-[var(--kave-primary)] text-white hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
-              >
-                <MessageSquare className="h-3 w-3" />
-                Mensagem
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={Boolean(sentRequestIds[member.id])}
-                onClick={async () => {
-                  const ok = await onSendFriendRequest(member.id);
-                  if (ok) {
-                    setSentRequestIds((prev) => ({ ...prev, [member.id]: true }));
-                  }
-                }}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded bg-[var(--kave-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--kave-text)] hover:bg-[var(--kave-surface-hover)] disabled:opacity-50 transition-colors cursor-pointer"
-              >
-                <UserPlus className="h-3 w-3" />
-                {sentRequestIds[member.id] ? 'Enviado' : 'Adicionar'}
-              </button>
+          <div className="mx-2 space-y-1.5 rounded-md bg-[var(--kave-userbar)] p-1.5">
+            <div className="flex items-center gap-1.5">
+              {isFriend ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenDmWithFriend(member)}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-semibold bg-[var(--kave-primary)] text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] transition-colors cursor-pointer"
+                >
+                  <MessageSquare className="h-3 w-3" />
+                  Mensagem
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={Boolean(sentRequestIds[member.id])}
+                  onClick={async () => {
+                    const ok = await onSendFriendRequest(member.id);
+                    if (ok) {
+                      setSentRequestIds((prev) => ({ ...prev, [member.id]: true }));
+                    }
+                  }}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded bg-[var(--kave-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--kave-text)] hover:bg-[var(--kave-surface-hover)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <UserPlus className="h-3 w-3" />
+                  {sentRequestIds[member.id] ? 'Enviado' : 'Adicionar'}
+                </button>
+              )}
+            </div>
+
+            {currentUserId === server.ownerId && !isOwner && (onKickMember || onBanMember) && (
+              <div className="flex items-center gap-1.5 pt-0.5 border-t border-[var(--kave-border)]">
+                {onKickMember && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm(`Expulsar ${member.name} do servidor?`)) return;
+                      await onKickMember(member.id);
+                      setSelectedMemberId(null);
+                    }}
+                    className="flex flex-1 items-center justify-center gap-1 rounded bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                    title="Expulsar membro"
+                  >
+                    <UserMinus className="h-3 w-3" />
+                    Expulsar
+                  </button>
+                )}
+                {onBanMember && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm(`Banir permanentemente ${member.name} do servidor?`)) return;
+                      await onBanMember(member.id);
+                      setSelectedMemberId(null);
+                    }}
+                    className="flex flex-1 items-center justify-center gap-1 rounded bg-rose-500/15 px-2 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/25 transition-colors cursor-pointer"
+                    title="Banir membro"
+                  >
+                    <Ban className="h-3 w-3" />
+                    Banir
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -1328,7 +1371,7 @@ export function ServerSettingsModal({
               <button
                 type="submit"
                 disabled={savingSettings || !editName.trim()}
-                className="rounded-lg bg-[var(--kave-primary)] px-5 py-2 text-xs font-semibold text-white hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 cursor-pointer"
+                className="rounded-lg bg-[var(--kave-primary)] px-5 py-2 text-xs font-semibold text-[var(--kave-primary-fg)] hover:bg-[var(--kave-primary-hover)] disabled:opacity-40 cursor-pointer"
               >
                 {savingSettings ? 'Salvando...' : 'Salvar'}
               </button>

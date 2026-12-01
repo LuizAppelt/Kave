@@ -128,13 +128,21 @@ export function loadConversations(userId?: string): Conversation[] {
 export function saveConversations(conversations: Conversation[], userId?: string): void {
   if (!userId) return;
   try {
-    const trimmed = conversations.map((c) => ({
-      ...c,
-      messages:
+    const trimmed = conversations.map((c) => {
+      const sliced =
         c.messages.length > MAX_MESSAGES_PER_CONVERSATION
           ? c.messages.slice(-MAX_MESSAGES_PER_CONVERSATION)
-          : c.messages,
-    }));
+          : c.messages;
+      const sanitizedMessages = sliced.map((m) =>
+        m.imageUrl && m.imageUrl.startsWith('data:')
+          ? { ...m, imageUrl: undefined }
+          : m
+      );
+      return {
+        ...c,
+        messages: sanitizedMessages,
+      };
+    });
     localStorage.setItem(`${KEY_CONVERSATIONS}_${userId}`, JSON.stringify(trimmed));
   } catch {
     // ignore quota errors

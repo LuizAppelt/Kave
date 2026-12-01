@@ -1,0 +1,65 @@
+# Stack Always-On Gratuita para Oracle Cloud Free Tier (ARM Ampere A1) ou VPS Linux
+# Uso básico (Node + PostgreSQL):
+#   docker compose up -d --build
+# Uso com LiveKit SFU self-hosted (6-10 pessoas sem pesar no PC do streamer):
+#   docker compose --profile sfu up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-kave}
+      POSTGRES_USER: ${POSTGRES_USER:-kave}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kave_change_me_in_prod}
+    volumes:
+      - kave_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kave} -d ${POSTGRES_DB:-kave}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3001}:3001"
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      TRUST_PROXY: "1"
+      DATABASE_URL: ${DATABASE_URL:-postgresql://kave:kave_change_me_in_prod@postgres:5432/kave}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      # Cloudflare R2 / S3-compatible object storage (10 GB grátis sem taxa de egresso)
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_PUBLIC_URL: ${R2_PUBLIC_URL:-}
+      # LiveKit SFU (Cloud Free 50 GB/mês ou self-hosted abaixo)
+      LIVEKIT_URL: ${LIVEKIT_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
+    volumes:
+      - kave_uploads:/app/uploads
+
+  livekit:
+    image: livekit/livekit-server:latest
+    profiles: ["sfu"]
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-secret_change_me_min_32_chars_long}"
+    command: --bind 0.0.0.0
+
+volumes:
+  kave_pgdata:
+  kave_uploads:

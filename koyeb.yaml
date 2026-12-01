@@ -1,0 +1,53 @@
+# Configuração para deploy Always-On gratuito no Koyeb Free Tier
+# Combine com PostgreSQL gratuito (Neon ou Supabase) + Cloudflare R2 (10 GB grátis)
+name: kave-server
+services:
+  - name: kave-api
+    type: web
+    instance_type: free
+    regions:
+      - was
+    docker:
+      dockerfile: server/Dockerfile
+      context: server
+    ports:
+      - port: 3001
+        protocol: http
+    routes:
+      - path: /
+        port: 3001
+    health_checks:
+      - http:
+          path: /health
+          port: 3001
+    env:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3001"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: DATABASE_URL
+        secret: DATABASE_URL
+      - key: JWT_SECRET
+        secret: JWT_SECRET
+      - key: GOOGLE_CLIENT_ID
+        secret: GOOGLE_CLIENT_ID
+      - key: ALLOWED_ORIGINS
+        secret: ALLOWED_ORIGINS
+      - key: R2_ENDPOINT
+        secret: R2_ENDPOINT
+      - key: R2_BUCKET
+        secret: R2_BUCKET
+      - key: R2_ACCESS_KEY_ID
+        secret: R2_ACCESS_KEY_ID
+      - key: R2_SECRET_ACCESS_KEY
+        secret: R2_SECRET_ACCESS_KEY
+      - key: R2_PUBLIC_URL
+        secret: R2_PUBLIC_URL
+      - key: LIVEKIT_URL
+        secret: LIVEKIT_URL
+      - key: LIVEKIT_API_KEY
+        secret: LIVEKIT_API_KEY
+      - key: LIVEKIT_API_SECRET
+        secret: LIVEKIT_API_SECRET

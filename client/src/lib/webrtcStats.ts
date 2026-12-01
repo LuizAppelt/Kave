@@ -19,6 +19,7 @@ export interface ConnectionStats {
 export interface StatsPrevSample {
   bytes: number;
   timestamp: number;
+  packetsLost?: number;
 }
 
 export async function collectWebRTCStats(
@@ -32,13 +33,33 @@ export async function collectWebRTCStats(
   let videoInbound: VideoStreamStats | null = null;
   let videoOutbound: VideoStreamStats | null = null;
 
+  // Prune stale samples from peers that left
+  const activePeerIds = new Set(peers.keys());
+  for (const key of Array.from(prevSamples.keys())) {
+    const peerPrefix = key.split(':')[0];
+    if (!activePeerIds.has(peerPrefix)) {
+      prevSamples.delete(key);
+    }
+  }
+
   const calcKbps = (key: string, bytes: number, timestamp: number): number => {
     const prev = prevSamples.get(key);
-    prevSamples.set(key, { bytes, timestamp });
+    prevSamples.set(key, { bytes, timestamp, packetsLost: prev?.packetsLost });
     if (!prev || timestamp <= prev.timestamp || bytes < prev.bytes) return 0;
     const dtSec = (timestamp - prev.timestamp) / 1000;
     if (dtSec <= 0) return 0;
     return Math.round(((bytes - prev.bytes) * 8) / dtSec / 1000);
+  };
+
+  const calcLossDelta = (key: string, cumulativeLost: number, timestamp: number): number => {
+    const prev = prevSamples.get(key);
+    prevSamples.set(key, {
+      bytes: prev?.bytes ?? 0,
+      timestamp,
+      packetsLost: cumulativeLost,
+    });
+    if (!prev || prev.packetsLost === undefined) return 0;
+    return Math.max(0, cumulativeLost - prev.packetsLost);
   };
 
   for (const [peerId, pc] of peers.entries()) {
@@ -50,34 +71,52 @@ export async function collectWebRTCStats(
     }
 
     const codecs = new Map<string, string>();
+    let selectedPairId: string | null = null;
+
     report.forEach((stat) => {
       if (stat.type === 'codec' && typeof stat.mimeType === 'string') {
         codecs.set(stat.id, stat.mimeType.replace(/^(video|audio)\//, '').toUpperCase());
       }
+      if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') {
+        selectedPairId = stat.selectedCandidatePairId;
+      }
     });
 
     report.forEach((stat) => {
-      if (
-        stat.type === 'candidate-pair' &&
-        (stat.state === 'succeeded' || stat.nominated) &&
-        typeof stat.currentRoundTripTime === 'number'
-      ) {
-        rttSum += stat.currentRoundTripTime * 1000;
-        rttCount += 1;
+      if (stat.type === 'candidate-pair' && typeof stat.currentRoundTripTime === 'number') {
+        const isSelected = selectedPairId
+          ? stat.id === selectedPairId
+          : stat.nominated && stat.state === 'succeeded';
+        if (isSelected) {
+          rttSum += stat.currentRoundTripTime * 1000;
+          rttCount += 1;
+        }
       }
 
       if (stat.type === 'inbound-rtp' && stat.kind === 'audio') {
         if (typeof stat.bytesReceived === 'number') {
-          audioBitrateKbps += calcKbps(`${peerId}:in-audio:${stat.id}`, stat.bytesReceived, stat.timestamp);
+          audioBitrateKbps += calcKbps(
+            `${peerId}:in-audio:${stat.id}`,
+            stat.bytesReceived,
+            stat.timestamp
+          );
         }
         if (typeof stat.packetsLost === 'number') {
-          audioPacketsLost += stat.packetsLost;
+          audioPacketsLost += calcLossDelta(
+            `${peerId}:loss-audio:${stat.id}`,
+            stat.packetsLost,
+            stat.timestamp
+          );
         }
       }
 
       if (stat.type === 'outbound-rtp' && stat.kind === 'audio') {
         if (typeof stat.bytesSent === 'number') {
-          audioBitrateKbps += calcKbps(`${peerId}:out-audio:${stat.id}`, stat.bytesSent, stat.timestamp);
+          audioBitrateKbps += calcKbps(
+            `${peerId}:out-audio:${stat.id}`,
+            stat.bytesSent,
+            stat.timestamp
+          );
         }
       }
 
@@ -90,13 +129,17 @@ export async function collectWebRTCStats(
         const height = stat.frameHeight || 0;
         const fps = Math.round(stat.framesPerSecond || 0);
         if (width > 0 || kbps > 0) {
+          const lossDelta =
+            typeof stat.packetsLost === 'number'
+              ? calcLossDelta(`${peerId}:loss-video:${stat.id}`, stat.packetsLost, stat.timestamp)
+              : 0;
           videoInbound = {
             width,
             height,
             fps,
-            bitrateKbps: kbps,
-            packetsLost: typeof stat.packetsLost === 'number' ? stat.packetsLost : 0,
-            codec: stat.codecId ? codecs.get(stat.codecId) : undefined,
+            bitrateKbps: (videoInbound?.bitrateKbps || 0) + kbps,
+            packetsLost: (videoInbound?.packetsLost || 0) + lossDelta,
+            codec: stat.codecId ? codecs.get(stat.codecId) : videoInbound?.codec,
           };
         }
       }
@@ -110,12 +153,13 @@ export async function collectWebRTCStats(
         const height = stat.frameHeight || 0;
         const fps = Math.round(stat.framesPerSecond || 0);
         if (width > 0 || kbps > 0) {
+          // Aggregate total outbound upload across all P2P viewers
           videoOutbound = {
-            width,
-            height,
-            fps,
-            bitrateKbps: kbps,
-            codec: stat.codecId ? codecs.get(stat.codecId) : undefined,
+            width: Math.max(width, videoOutbound?.width || 0),
+            height: Math.max(height, videoOutbound?.height || 0),
+            fps: Math.max(fps, videoOutbound?.fps || 0),
+            bitrateKbps: (videoOutbound?.bitrateKbps || 0) + kbps,
+            codec: stat.codecId ? codecs.get(stat.codecId) : videoOutbound?.codec,
           };
         }
       }
