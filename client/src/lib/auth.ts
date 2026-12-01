@@ -104,12 +104,13 @@ export async function completeOnboardingOnServer(): Promise<void> {
 }
 
 export async function logoutFromServer(): Promise<void> {
+  const headers = buildAuthHeaders();
   setStoredSessionToken(null);
   try {
     await fetch(`${SERVER_URL}/auth/logout`, {
       method: 'POST',
       credentials: 'include',
-      headers: buildAuthHeaders(),
+      headers,
     });
   } catch {
     // ignore network errors on logout
