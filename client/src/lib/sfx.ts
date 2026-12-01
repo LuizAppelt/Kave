@@ -2,11 +2,35 @@
  * Zero-asset subtle call sound effects synthesized via Web Audio API.
  */
 let sharedCtx: AudioContext | null = null;
+let sfxSinkId = '';
+
+type SinkCapableAudioContext = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+function applySinkToCtx(ctx: AudioContext) {
+  const sinkCtx = ctx as SinkCapableAudioContext;
+  if (typeof sinkCtx.setSinkId === 'function') {
+    sinkCtx.setSinkId(sfxSinkId || '').catch(() => {
+      if (sfxSinkId) {
+        sinkCtx.setSinkId?.('').catch(() => {});
+      }
+    });
+  }
+}
+
+export function setSfxOutputDevice(deviceId: string): void {
+  sfxSinkId = deviceId || '';
+  if (sharedCtx && sharedCtx.state !== 'closed') {
+    applySinkToCtx(sharedCtx);
+  }
+}
 
 function getCtx(): AudioContext | null {
   try {
     if (!sharedCtx || sharedCtx.state === 'closed') {
       sharedCtx = new AudioContext();
+      applySinkToCtx(sharedCtx);
     }
     if (sharedCtx.state === 'suspended') {
       sharedCtx.resume().catch(() => {});
@@ -34,6 +58,15 @@ function playTone(freq: number, duration: number, startOffset = 0, gainPeak = 0.
 
   osc.connect(gain);
   gain.connect(ctx.destination);
+
+  osc.onended = () => {
+    try {
+      osc.disconnect();
+      gain.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+  };
 
   osc.start(now);
   osc.stop(now + duration + 0.02);

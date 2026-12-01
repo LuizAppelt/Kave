@@ -37,12 +37,16 @@ import {
 } from '../lib/social';
 import type { ChatMessage, InputProfile, Participant, StreamSettings } from '../types';
 import { createMicSession, preferStereoOpusSdp, type MicSession } from '../lib/audio';
-import { srtToVttBlobUrl } from '../lib/srt';
-import { getAvatarStyle, sfx } from '../lib/sfx';
+import { parseSubtitleFile } from '../lib/srt';
+import { getAvatarStyle, setSfxOutputDevice, sfx } from '../lib/sfx';
 import { UserAvatar } from './UserAvatar';
 import { ScreenShareModal, type ScreenShareConfig } from './ScreenShareModal';
 import { bindTauriCallControls, isTauriEnv } from '../lib/tauri';
-import { getStoredSessionToken } from '../lib/auth';
+import {
+  DEFAULT_ICE_SERVERS,
+  fetchIceServers,
+  getStoredSessionToken,
+} from '../lib/auth';
 import {
   collectWebRTCStats,
   type ConnectionStats,
@@ -51,10 +55,35 @@ import {
 
 const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-];
+interface PeerNegotiationEntry {
+  pc: RTCPeerConnection;
+  polite: boolean;
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  isSettingRemoteAnswerPending: boolean;
+  pendingIceCandidates: RTCIceCandidateInit[];
+  voiceTransceiver: RTCRtpTransceiver;
+  mediaVideoTransceiver: RTCRtpTransceiver;
+  mediaAudioTransceiver: RTCRtpTransceiver;
+  subtitleChannel: RTCDataChannel | null;
+  iceRestartTimer: number | null;
+}
+
+type SinkCapableMediaElement = HTMLMediaElement & {
+  setSinkId?: (id: string) => Promise<void>;
+};
+
+async function applySinkIdSafe(el: HTMLMediaElement | null, deviceId: string) {
+  const target = el as SinkCapableMediaElement | null;
+  if (!target || typeof target.setSinkId !== 'function') return;
+  try {
+    await target.setSinkId(deviceId || '');
+  } catch {
+    if (deviceId) {
+      await target.setSinkId('').catch(() => {});
+    }
+  }
+}
 
 export interface RoomServerContext {
   serverName: string;
@@ -105,6 +134,7 @@ interface RemoteAudioProps {
   volume: number;
   deafened: boolean;
   outputDeviceId: string;
+  onAutoplayBlocked?: () => void;
 }
 
 let sharedRemoteAudioCtx: AudioContext | null = null;
@@ -116,11 +146,27 @@ function getSharedRemoteAudioContext(): AudioContext {
   return sharedRemoteAudioCtx;
 }
 
-function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioProps) {
+export function resumeSharedRemoteAudioContext(): Promise<void> {
+  const ctx = getSharedRemoteAudioContext();
+  if (ctx.state === 'suspended') {
+    return ctx.resume().catch(() => {});
+  }
+  return Promise.resolve();
+}
+
+function RemoteAudio({
+  stream,
+  volume,
+  deafened,
+  outputDeviceId,
+  onAutoplayBlocked,
+}: RemoteAudioProps) {
   const outputRef = useRef<HTMLAudioElement | null>(null);
   const sinkKeepAliveRef = useRef<HTMLAudioElement | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const useDirectFallbackRef = useRef(false);
+  const onAutoplayBlockedRef = useRef(onAutoplayBlocked);
+  onAutoplayBlockedRef.current = onAutoplayBlocked;
 
   // Route remote audio through a single shared Web Audio Context + per-peer GainNode (0%–200%)
   // while keeping setSinkId() working on the final <audio> element.
@@ -128,8 +174,25 @@ function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioPr
     let source: MediaStreamAudioSourceNode | null = null;
     let gain: GainNode | null = null;
     let dest: MediaStreamAudioDestinationNode | null = null;
+    const outputEl = outputRef.current;
+    const keepAliveEl = sinkKeepAliveRef.current;
+
+    const tryPlay = (el: HTMLAudioElement | null) => {
+      if (!el) return;
+      el.play().catch((err: unknown) => {
+        if (err && typeof err === 'object' && 'name' in err && err.name === 'NotAllowedError') {
+          onAutoplayBlockedRef.current?.();
+        }
+      });
+    };
+
     try {
       const ctx = getSharedRemoteAudioContext();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {
+          onAutoplayBlockedRef.current?.();
+        });
+      }
       source = ctx.createMediaStreamSource(stream);
       gain = ctx.createGain();
       gain.gain.value = deafened ? 0 : Math.min(2, Math.max(0, volume / 100));
@@ -141,19 +204,23 @@ function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioPr
       useDirectFallbackRef.current = false;
 
       // Chromium/WebView2 requires an <audio> attached to the raw WebRTC stream to pull frames
-      if (sinkKeepAliveRef.current) {
-        sinkKeepAliveRef.current.srcObject = stream;
-        sinkKeepAliveRef.current.muted = true;
+      if (keepAliveEl) {
+        keepAliveEl.srcObject = stream;
+        keepAliveEl.muted = true;
+        keepAliveEl.play().catch(() => {});
       }
-      if (outputRef.current) {
-        outputRef.current.srcObject = dest.stream;
-        outputRef.current.volume = 1;
-        outputRef.current.muted = deafened;
+      if (outputEl) {
+        outputEl.srcObject = dest.stream;
+        outputEl.volume = 1;
+        outputEl.muted = deafened;
+        tryPlay(outputEl);
       }
     } catch {
       useDirectFallbackRef.current = true;
-      if (outputRef.current) {
-        outputRef.current.srcObject = stream;
+      if (outputEl) {
+        outputEl.srcObject = stream;
+        outputEl.muted = deafened;
+        tryPlay(outputEl);
       }
     }
 
@@ -164,6 +231,17 @@ function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioPr
         gain?.disconnect();
       } catch {
         // Ignore disconnect errors
+      }
+      if (dest) {
+        dest.stream.getTracks().forEach((t) => t.stop());
+      }
+      if (outputEl) {
+        outputEl.pause();
+        outputEl.srcObject = null;
+      }
+      if (keepAliveEl) {
+        keepAliveEl.pause();
+        keepAliveEl.srcObject = null;
       }
     };
   }, [stream]);
@@ -189,12 +267,8 @@ function RemoteAudio({ stream, volume, deafened, outputDeviceId }: RemoteAudioPr
   }, [volume, deafened]);
 
   useEffect(() => {
-    const el = outputRef.current as
-      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
-      | null;
-    if (el && el.setSinkId && outputDeviceId) {
-      el.setSinkId(outputDeviceId).catch(() => {});
-    }
+    // Always call setSinkId (including '' for system default) so returning to default works
+    applySinkIdSafe(outputRef.current, outputDeviceId);
   }, [outputDeviceId]);
 
   return (
@@ -351,13 +425,43 @@ export function RoomView({
   const [showStats, setShowStats] = useState(false);
   const [connStats, setConnStats] = useState<ConnectionStats | null>(null);
 
-  // Remote media streams
-  const [remoteAudioStreams, setRemoteAudioStreams] = useState<Record<string, MediaStream>>({});
-  const [remoteVideoStream, setRemoteVideoStream] = useState<{
-    peerId: string;
-    stream: MediaStream;
-  } | null>(null);
+  // Remote media streams (separated: voice audio vs media/stream audio + multi-stream video)
+  const [remoteVoiceStreams, setRemoteVoiceStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteMediaAudioStreams, setRemoteMediaAudioStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteVideoStreams, setRemoteVideoStreams] = useState<Record<string, MediaStream>>({});
+  const [selectedVideoPeerId, setSelectedVideoPeerId] = useState<string | null>(null);
   const [watchingRemoteVideo, setWatchingRemoteVideo] = useState(true);
+  const [mediaVolume, setMediaVolume] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('kave_media_volume') ?? '100');
+    return Number.isFinite(raw) ? Math.min(200, Math.max(0, raw)) : 100;
+  });
+
+  // Remote subtitles received via RTCDataChannel
+  const [remoteSubtitles, setRemoteSubtitles] = useState<Record<string, string>>({});
+  const [showRemoteSubtitles, setShowRemoteSubtitles] = useState<boolean>(
+    () => localStorage.getItem('kave_remote_subs_enabled') !== '0'
+  );
+  const [subtitleSize, setSubtitleSize] = useState<'sm' | 'md' | 'lg'>(() => {
+    const raw = localStorage.getItem('kave_remote_subs_size');
+    return raw === 'sm' || raw === 'lg' ? raw : 'md';
+  });
+
+  // Autoplay / Media / Room notices
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [mediaNotice, setMediaNotice] = useState<string | null>(null);
+  const [roomErrorNotice, setRoomErrorNotice] = useState<string | null>(null);
+  const [hasTurnRelay, setHasTurnRelay] = useState(false);
+
+  // Derived active remote video stream
+  const remoteVideoPeerIds = Object.keys(remoteVideoStreams);
+  const activeVideoPeerId =
+    selectedVideoPeerId && remoteVideoStreams[selectedVideoPeerId]
+      ? selectedVideoPeerId
+      : remoteVideoPeerIds[0] ?? null;
+  const remoteVideoStream =
+    activeVideoPeerId && remoteVideoStreams[activeVideoPeerId]
+      ? { peerId: activeVideoPeerId, stream: remoteVideoStreams[activeVideoPeerId] }
+      : null;
 
   // Local sharing state (Screen Share or Local Video .mkv/.mp4)
   const [sharingMode, setSharingMode] = useState<null | 'screen' | 'video'>(null);
@@ -374,9 +478,18 @@ export function RoomView({
 
   // Refs
   const socketRef = useRef<Socket | null>(null);
+  const selfIdRef = useRef<string>('');
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const peerEntriesRef = useRef<Map<string, PeerNegotiationEntry>>(new Map());
   const micSessionRef = useRef<MicSession | null>(null);
   const shareStreamRef = useRef<MediaStream | null>(null);
+  const activeLocalSubtitleRef = useRef<string>('');
+  const localVideoUrlRef = useRef<string | null>(null);
+  const subtitleUrlRef = useRef<string | null>(null);
+  const stopSharingRef = useRef<() => Promise<void>>(async () => {});
+  const onLeaveRef = useRef(onLeave);
+  onLeaveRef.current = onLeave;
   const localScreenVideoRef = useRef<HTMLVideoElement | null>(null);
   const localFileVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -414,6 +527,39 @@ export function RoomView({
   useEffect(() => {
     localStorage.setItem('kave_volumes', JSON.stringify(volumes));
   }, [volumes]);
+
+  useEffect(() => {
+    localStorage.setItem('kave_media_volume', String(mediaVolume));
+  }, [mediaVolume]);
+
+  useEffect(() => {
+    localStorage.setItem('kave_remote_subs_enabled', showRemoteSubtitles ? '1' : '0');
+  }, [showRemoteSubtitles]);
+
+  useEffect(() => {
+    localStorage.setItem('kave_remote_subs_size', subtitleSize);
+  }, [subtitleSize]);
+
+  useEffect(() => {
+    setSfxOutputDevice(selectedOutputId);
+    applySinkIdSafe(localFileVideoRef.current, selectedOutputId);
+  }, [selectedOutputId]);
+
+  useEffect(() => {
+    localVideoUrlRef.current = localVideoUrl;
+  }, [localVideoUrl]);
+
+  useEffect(() => {
+    subtitleUrlRef.current = subtitleUrl;
+  }, [subtitleUrl]);
+
+  // Revoke any Object URLs on unmount to avoid memory leaks
+  useEffect(() => {
+    return () => {
+      if (localVideoUrlRef.current) URL.revokeObjectURL(localVideoUrlRef.current);
+      if (subtitleUrlRef.current) URL.revokeObjectURL(subtitleUrlRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     noiseGateRef.current = noiseGate;
@@ -471,6 +617,87 @@ export function RoomView({
     }
   }, [displayedMessages.length, chatOpen, fpsMode]);
 
+  const broadcastSubtitleCue = useCallback((text: string) => {
+    activeLocalSubtitleRef.current = text;
+    const payload = JSON.stringify({ type: 'subtitle', text });
+    for (const entry of peerEntriesRef.current.values()) {
+      const ch = entry.subtitleChannel;
+      if (ch && ch.readyState === 'open') {
+        try {
+          ch.send(payload);
+        } catch {
+          // ignore send errors on closing channel
+        }
+      }
+    }
+  }, []);
+
+  const destroyPeer = useCallback((peerId: string) => {
+    const entry = peerEntriesRef.current.get(peerId);
+    if (entry) {
+      if (entry.iceRestartTimer !== null) {
+        window.clearTimeout(entry.iceRestartTimer);
+        entry.iceRestartTimer = null;
+      }
+      try {
+        entry.subtitleChannel?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        entry.pc.close();
+      } catch {
+        // ignore
+      }
+      peerEntriesRef.current.delete(peerId);
+    } else {
+      const pc = peersRef.current.get(peerId);
+      if (pc) {
+        try {
+          pc.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    peersRef.current.delete(peerId);
+    statsPrevRef.current.delete(peerId);
+
+    setRemoteVoiceStreams((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    setRemoteMediaAudioStreams((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    setRemoteVideoStreams((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    setRemoteSubtitles((prev) => {
+      if (!(peerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    setSelectedVideoPeerId((curr) => (curr === peerId ? null : curr));
+  }, []);
+
+  const resetAllPeers = useCallback(() => {
+    const ids = Array.from(new Set([...peerEntriesRef.current.keys(), ...peersRef.current.keys()]));
+    for (const id of ids) {
+      destroyPeer(id);
+    }
+    statsPrevRef.current.clear();
+  }, [destroyPeer]);
+
   const tuneVideoSender = async (
     pc: RTCPeerConnection,
     fps: 30 | 60,
@@ -486,109 +713,342 @@ export function RoomView({
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-      const bitrateMap = {
+      const singlePeerCap = {
         '1080p-60': 6_000_000,
         '1080p-30': 4_000_000,
         '720p-60': 3_500_000,
         '720p-30': 2_000_000,
       } as const;
-      params.encodings[0].maxBitrate = bitrateMap[`${resolution}-${fps}`];
+      // Dynamic upload budget across up to 10 participants so full-mesh stays playable
+      const totalUploadBudget = {
+        '1080p-60': 12_000_000,
+        '1080p-30': 8_000_000,
+        '720p-60': 7_000_000,
+        '720p-30': 4_500_000,
+      } as const;
+      const key = `${resolution}-${fps}` as keyof typeof singlePeerCap;
+      const peerCount = Math.max(1, peersRef.current.size);
+      const targetBitrate = Math.max(
+        600_000,
+        Math.min(singlePeerCap[key], Math.floor(totalUploadBudget[key] / peerCount))
+      );
+
+      params.encodings[0].maxBitrate = targetBitrate;
       params.encodings[0].maxFramerate = fps;
-      params.degradationPreference = 'maintain-resolution';
+      params.degradationPreference = peerCount >= 3 ? 'balanced' : 'maintain-resolution';
       await sender.setParameters(params);
     } catch {
-      // Ignore if restricted
+      // Ignore if restricted before negotiation completes
     }
   };
 
-  const createPeer = useCallback((peerId: string, initiator: boolean) => {
-    const existing = peersRef.current.get(peerId);
-    if (existing) return existing;
-
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-    peersRef.current.set(peerId, pc);
-
-    const micTrack = micSessionRef.current?.outputStream.getAudioTracks()[0];
-    if (micTrack) {
-      pc.addTrack(micTrack, micSessionRef.current!.outputStream);
-    }
-
-    if (shareStreamRef.current) {
-      shareStreamRef.current.getTracks().forEach((track) => {
-        pc.addTrack(track, shareStreamRef.current!);
-      });
-    }
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        socketRef.current?.emit('webrtc-ice-candidate', {
-          to: peerId,
-          candidate: event.candidate,
-        });
-      }
-    };
-
-    pc.ontrack = (event) => {
-      const stream = event.streams?.[0] || new MediaStream([event.track]);
-
-      if (event.track.kind === 'video') {
-        setRemoteVideoStream({ peerId, stream });
-        setWatchingRemoteVideo(true);
-        event.track.onended = () => {
-          setRemoteVideoStream((curr) => (curr?.peerId === peerId ? null : curr));
-        };
-      } else if (event.track.kind === 'audio') {
-        const streamKey = `${peerId}:${stream.id}`;
-        setRemoteAudioStreams((prev) => ({ ...prev, [streamKey]: stream }));
-        event.track.onended = () => {
-          setRemoteAudioStreams((prev) => {
-            if (!(streamKey in prev)) return prev;
-            const next = { ...prev };
-            delete next[streamKey];
-            return next;
-          });
-        };
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        peersRef.current.delete(peerId);
-      }
-    };
-
-    if (initiator) {
-      tuneVideoSender(
-        pc,
-        streamSettingsRef.current.fps,
-        streamSettingsRef.current.resolution
-      )
-        .then(() => pc.createOffer())
-        .then(async (offer) => {
-          if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
-          await pc.setLocalDescription(offer);
-          socketRef.current?.emit('webrtc-offer', { to: peerId, offer });
-        })
-        .catch(() => {});
-    }
-
-    return pc;
-  }, []);
-
-  const renegotiateAll = useCallback(async () => {
-    const { fps, resolution } = streamSettingsRef.current;
-    for (const [peerId, pc] of peersRef.current.entries()) {
+  const flushPendingIceCandidates = async (entry: PeerNegotiationEntry) => {
+    if (!entry.pc.remoteDescription || entry.pendingIceCandidates.length === 0) return;
+    const queued = entry.pendingIceCandidates.splice(0, entry.pendingIceCandidates.length);
+    for (const candidate of queued) {
       try {
-        await tuneVideoSender(pc, fps, resolution);
-        const offer = await pc.createOffer();
-        if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
-        await pc.setLocalDescription(offer);
-        socketRef.current?.emit('webrtc-offer', { to: peerId, offer });
+        await entry.pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch {
-        // Ignore renegotiation race
+        // Ignore stale ICE candidates
       }
     }
-  }, [streamSettings.fps]);
+  };
+
+  const attachSubtitleChannel = useCallback(
+    (peerId: string, channel: RTCDataChannel, entry: PeerNegotiationEntry) => {
+      entry.subtitleChannel = channel;
+      channel.onopen = () => {
+        if (activeLocalSubtitleRef.current) {
+          try {
+            channel.send(
+              JSON.stringify({ type: 'subtitle', text: activeLocalSubtitleRef.current })
+            );
+          } catch {
+            // ignore
+          }
+        }
+      };
+      channel.onmessage = (evt) => {
+        if (typeof evt.data !== 'string') return;
+        try {
+          const parsed = JSON.parse(evt.data);
+          if (parsed && parsed.type === 'subtitle' && typeof parsed.text === 'string') {
+            const cleanText = parsed.text.slice(0, 600);
+            setRemoteSubtitles((prev) => {
+              if (!cleanText) {
+                if (!(peerId in prev)) return prev;
+                const next = { ...prev };
+                delete next[peerId];
+                return next;
+              }
+              if (prev[peerId] === cleanText) return prev;
+              return { ...prev, [peerId]: cleanText };
+            });
+          }
+        } catch {
+          // ignore malformed DataChannel payloads
+        }
+      };
+      channel.onclose = () => {
+        if (entry.subtitleChannel === channel) {
+          entry.subtitleChannel = null;
+        }
+        setRemoteSubtitles((prev) => {
+          if (!(peerId in prev)) return prev;
+          const next = { ...prev };
+          delete next[peerId];
+          return next;
+        });
+      };
+    },
+    []
+  );
+
+  const ensurePeer = useCallback(
+    (peerId: string): PeerNegotiationEntry => {
+      const existing = peerEntriesRef.current.get(peerId);
+      if (existing) return existing;
+
+      const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
+      const polite = selfIdRef.current < peerId;
+
+      const micStream = micSessionRef.current?.outputStream ?? null;
+      const micTrack = micStream?.getAudioTracks()[0] ?? null;
+
+      const shareStream = shareStreamRef.current;
+      const shareVideoTrack = shareStream?.getVideoTracks()[0] ?? null;
+      const shareAudioTrack = shareStream?.getAudioTracks()[0] ?? null;
+
+      // Explicit fixed transceivers:
+      // 0: voice audio (supports listen-only via 'recvonly')
+      // 1: shared video (supports late-joiners cleanly)
+      // 2: shared media audio (isolated from voice audio)
+      const voiceTransceiver = pc.addTransceiver(micTrack ?? 'audio', {
+        direction: micTrack ? 'sendrecv' : 'recvonly',
+        streams: micStream ? [micStream] : [],
+      });
+      const mediaVideoTransceiver = pc.addTransceiver(shareVideoTrack ?? 'video', {
+        direction: shareVideoTrack ? 'sendrecv' : 'recvonly',
+        streams: shareStream ? [shareStream] : [],
+      });
+      const mediaAudioTransceiver = pc.addTransceiver(shareAudioTrack ?? 'audio', {
+        direction: shareAudioTrack ? 'sendrecv' : 'recvonly',
+        streams: shareStream ? [shareStream] : [],
+      });
+
+      const entry: PeerNegotiationEntry = {
+        pc,
+        polite,
+        makingOffer: false,
+        ignoreOffer: false,
+        isSettingRemoteAnswerPending: false,
+        pendingIceCandidates: [],
+        voiceTransceiver,
+        mediaVideoTransceiver,
+        mediaAudioTransceiver,
+        subtitleChannel: null,
+        iceRestartTimer: null,
+      };
+
+      peersRef.current.set(peerId, pc);
+      peerEntriesRef.current.set(peerId, entry);
+
+      // Impolite peer creates the subtitles DataChannel; polite peer accepts via ondatachannel
+      if (!polite) {
+        try {
+          const dc = pc.createDataChannel('subtitles', { ordered: true });
+          attachSubtitleChannel(peerId, dc, entry);
+        } catch {
+          // ignore
+        }
+      }
+
+      pc.ondatachannel = (event) => {
+        if (event.channel.label === 'subtitles') {
+          attachSubtitleChannel(peerId, event.channel, entry);
+        }
+      };
+
+      pc.onnegotiationneeded = async () => {
+        try {
+          entry.makingOffer = true;
+          const offer = await pc.createOffer();
+          if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+          if (pc.signalingState !== 'stable') return;
+          await pc.setLocalDescription(offer);
+          socketRef.current?.emit('webrtc-offer', {
+            to: peerId,
+            offer: pc.localDescription,
+          });
+          if (shareStreamRef.current) {
+            tuneVideoSender(
+              pc,
+              streamSettingsRef.current.fps,
+              streamSettingsRef.current.resolution
+            ).catch(() => {});
+          }
+        } catch {
+          // Perfect Negotiation handles concurrent races cleanly
+        } finally {
+          entry.makingOffer = false;
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          socketRef.current?.emit('webrtc-ice-candidate', {
+            to: peerId,
+            candidate: event.candidate,
+          });
+        }
+      };
+
+      pc.ontrack = (event) => {
+        const track = event.track;
+
+        if (track.kind === 'video') {
+          // Video-only MediaStream prevents duplicate audio playback in <video>
+          const videoOnlyStream = new MediaStream([track]);
+          const publishVideo = () => {
+            setRemoteVideoStreams((prev) => ({ ...prev, [peerId]: videoOnlyStream }));
+            setSelectedVideoPeerId((curr) => curr ?? peerId);
+            setWatchingRemoteVideo(true);
+          };
+          const removeVideo = () => {
+            setRemoteVideoStreams((prev) => {
+              if (prev[peerId] !== videoOnlyStream) return prev;
+              const next = { ...prev };
+              delete next[peerId];
+              return next;
+            });
+            setSelectedVideoPeerId((curr) => (curr === peerId ? null : curr));
+          };
+
+          if (!track.muted) {
+            publishVideo();
+          }
+          track.onunmute = publishVideo;
+          track.onmute = removeVideo;
+          track.onended = removeVideo;
+        } else if (track.kind === 'audio') {
+          const audioTransceivers = pc
+            .getTransceivers()
+            .filter((t) => t.receiver.track?.kind === 'audio');
+          const isMediaAudio =
+            event.transceiver === entry.mediaAudioTransceiver ||
+            audioTransceivers.indexOf(event.transceiver) >= 1;
+
+          const audioStream = new MediaStream([track]);
+
+          if (isMediaAudio) {
+            const publishMediaAudio = () => {
+              setRemoteMediaAudioStreams((prev) => ({ ...prev, [peerId]: audioStream }));
+            };
+            const removeMediaAudio = () => {
+              setRemoteMediaAudioStreams((prev) => {
+                if (prev[peerId] !== audioStream) return prev;
+                const next = { ...prev };
+                delete next[peerId];
+                return next;
+              });
+            };
+            if (!track.muted) {
+              publishMediaAudio();
+            }
+            track.onunmute = publishMediaAudio;
+            track.onmute = removeMediaAudio;
+            track.onended = removeMediaAudio;
+          } else {
+            const publishVoice = () => {
+              setRemoteVoiceStreams((prev) => ({ ...prev, [peerId]: audioStream }));
+            };
+            const removeVoice = () => {
+              setRemoteVoiceStreams((prev) => {
+                if (prev[peerId] !== audioStream) return prev;
+                const next = { ...prev };
+                delete next[peerId];
+                return next;
+              });
+            };
+            publishVoice();
+            track.onunmute = publishVoice;
+            track.onended = removeVoice;
+          }
+        }
+      };
+
+      const handleIceFailure = () => {
+        if (entry.iceRestartTimer !== null) return;
+        try {
+          if (typeof pc.restartIce === 'function') {
+            pc.restartIce();
+          }
+        } catch {
+          // ignore
+        }
+        entry.iceRestartTimer = window.setTimeout(() => {
+          entry.iceRestartTimer = null;
+          if (
+            pc.iceConnectionState === 'failed' ||
+            pc.connectionState === 'failed' ||
+            pc.connectionState === 'closed'
+          ) {
+            destroyPeer(peerId);
+          }
+        }, 8000);
+      };
+
+      const clearIceFailureTimer = () => {
+        if (entry.iceRestartTimer !== null) {
+          window.clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          clearIceFailureTimer();
+        } else if (pc.iceConnectionState === 'failed') {
+          handleIceFailure();
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') {
+          clearIceFailureTimer();
+        } else if (pc.connectionState === 'failed') {
+          handleIceFailure();
+        } else if (pc.connectionState === 'closed') {
+          destroyPeer(peerId);
+        }
+      };
+
+      return entry;
+    },
+    [attachSubtitleChannel, destroyPeer]
+  );
+
+  const syncShareTracksToAllPeers = useCallback(async (stream: MediaStream | null) => {
+    const videoTrack = stream?.getVideoTracks()[0] ?? null;
+    const audioTrack = stream?.getAudioTracks()[0] ?? null;
+    const { fps, resolution } = streamSettingsRef.current;
+
+    for (const entry of peerEntriesRef.current.values()) {
+      try {
+        await entry.mediaVideoTransceiver.sender.replaceTrack(videoTrack);
+        entry.mediaVideoTransceiver.direction = videoTrack ? 'sendrecv' : 'recvonly';
+
+        await entry.mediaAudioTransceiver.sender.replaceTrack(audioTrack);
+        entry.mediaAudioTransceiver.direction = audioTrack ? 'sendrecv' : 'recvonly';
+
+        if (videoTrack) {
+          await tuneVideoSender(entry.pc, fps, resolution);
+        }
+      } catch {
+        // Ignore individual peer update errors
+      }
+    }
+  }, []);
 
   // Connect Mic + Socket
   useEffect(() => {
@@ -597,60 +1057,68 @@ export function RoomView({
     let pingInterval: number | null = null;
 
     const init = async () => {
-      try {
-        const session = await createMicSession(
-          inputProfileRef.current,
-          selectedMicIdRef.current || undefined
-        );
-        if (!active) {
-          session.cleanup();
-          return;
-        }
-        micSessionRef.current = session;
-        const initTrack = session.outputStream.getAudioTracks()[0];
-        if (initTrack) {
-          initTrack.enabled = !mutedRef.current && !deafenedRef.current;
-        }
-
-        let lastSpeaking = false;
-        speakInterval = window.setInterval(() => {
-          if (!micSessionRef.current) return;
-          const track = micSessionRef.current.outputStream.getAudioTracks()[0];
-          const level = micSessionRef.current.getLevel();
-          if (showAudioMenuRef.current) {
-            setMicLevel(level);
-          }
-
-          const now = Date.now();
-          let gateOpen = true;
-
-          if (pttEnabledRef.current) {
-            if (pttPressedRef.current) {
-              pttReleaseUntilRef.current = now + 180;
+      // Fetch ICE/TURN config and acquire microphone in parallel
+      const [iceConfig] = await Promise.all([
+        fetchIceServers(),
+        (async () => {
+          try {
+            const session = await createMicSession(
+              inputProfileRef.current,
+              selectedMicIdRef.current || undefined
+            );
+            if (!active) {
+              session.cleanup();
+              return;
             }
-            gateOpen = pttPressedRef.current || now < pttReleaseUntilRef.current;
-          } else if (noiseGateRef.current > 0) {
-            if (level >= noiseGateRef.current) {
-              gateHoldUntilRef.current = now + 280;
+            micSessionRef.current = session;
+            const initTrack = session.outputStream.getAudioTracks()[0];
+            if (initTrack) {
+              initTrack.enabled = !mutedRef.current && !deafenedRef.current;
             }
-            gateOpen = level >= noiseGateRef.current || now < gateHoldUntilRef.current;
-          }
 
-          micSessionRef.current.setGateOpen(gateOpen);
+            let lastSpeaking = false;
+            speakInterval = window.setInterval(() => {
+              if (!micSessionRef.current) return;
+              const track = micSessionRef.current.outputStream.getAudioTracks()[0];
+              const level = micSessionRef.current.getLevel();
+              if (showAudioMenuRef.current) {
+                setMicLevel(level);
+              }
 
-          const isSpeaking =
-            Boolean(track?.enabled) && gateOpen && level > Math.max(12, noiseGateRef.current);
-          if (isSpeaking !== lastSpeaking) {
-            lastSpeaking = isSpeaking;
-            setSelfSpeaking(isSpeaking);
-            socketRef.current?.emit('update-status', { speaking: isSpeaking });
+              const now = Date.now();
+              let gateOpen = true;
+
+              if (pttEnabledRef.current) {
+                if (pttPressedRef.current) {
+                  pttReleaseUntilRef.current = now + 180;
+                }
+                gateOpen = pttPressedRef.current || now < pttReleaseUntilRef.current;
+              } else if (noiseGateRef.current > 0) {
+                if (level >= noiseGateRef.current) {
+                  gateHoldUntilRef.current = now + 280;
+                }
+                gateOpen = level >= noiseGateRef.current || now < gateHoldUntilRef.current;
+              }
+
+              micSessionRef.current.setGateOpen(gateOpen);
+
+              const isSpeaking =
+                Boolean(track?.enabled) && gateOpen && level > Math.max(12, noiseGateRef.current);
+              if (isSpeaking !== lastSpeaking) {
+                lastSpeaking = isSpeaking;
+                setSelfSpeaking(isSpeaking);
+                socketRef.current?.emit('update-status', { speaking: isSpeaking });
+              }
+            }, 60);
+          } catch {
+            // Listen-only fallback (handled by recvonly voice transceiver)
           }
-        }, 60);
-      } catch {
-        // Listen-only fallback
-      }
+        })(),
+      ]);
 
       if (!active) return;
+      iceServersRef.current = iceConfig.iceServers;
+      setHasTurnRelay(iceConfig.hasTurn);
 
       const token = getStoredSessionToken();
       const socket = io(SERVER_URL, {
@@ -662,6 +1130,7 @@ export function RoomView({
 
       socket.on('connect', () => {
         setConnected(true);
+        setRoomErrorNotice(null);
         socket.emit('join-room', {
           roomId: currentRoomIdRef.current,
           userName: userNameRef.current,
@@ -674,7 +1143,15 @@ export function RoomView({
         });
       });
 
-      socket.on('disconnect', () => setConnected(false));
+      socket.on('disconnect', () => {
+        setConnected(false);
+        resetAllPeers();
+      });
+
+      socket.on('room-closed', () => {
+        resetAllPeers();
+        onLeaveRef.current();
+      });
 
       socket.on(
         'room-auth-required',
@@ -700,6 +1177,8 @@ export function RoomView({
         }) => {
           setAuthPrompt(null);
           setAuthPasswordInput('');
+          setRoomErrorNotice(null);
+          selfIdRef.current = data.selfId;
           setSelfId(data.selfId);
           currentRoomIdRef.current = data.roomId;
           setCurrentRoomId(data.roomId);
@@ -708,13 +1187,19 @@ export function RoomView({
           if (data.hostId) setHostId(data.hostId);
           setParticipants(data.participants);
           participantIdsRef.current = new Set(data.participants.map((p) => p.id));
+
           // Reset any stale peer connections before creating fresh mesh (e.g. after reconnect)
-          peersRef.current.forEach((pc) => pc.close());
-          peersRef.current.clear();
-          setRemoteAudioStreams({});
+          resetAllPeers();
           if (data.messages) setMessages(data.messages);
           if (sfxEnabledRef.current) sfx.join();
-          data.participants.forEach((p) => createPeer(p.id, true));
+
+          // Create peers with explicit transceivers (Perfect Negotiation avoids glare)
+          data.participants.forEach((p) => {
+            ensurePeer(p.id);
+            if (p.sharing) {
+              socket.emit('webrtc-request-renegotiate', { to: p.id });
+            }
+          });
         }
       );
 
@@ -740,9 +1225,13 @@ export function RoomView({
         }
       );
 
-      socket.on('room-error', (data: { error?: string; message?: string }) => {
+      socket.on('room-error', (data: { code?: string; error?: string; message?: string }) => {
+        const msg = data?.error || data?.message || 'Não foi possível atualizar a sala.';
         setEditSaving(false);
-        setEditError(data?.error || data?.message || 'Não foi possível atualizar a sala.');
+        setEditError(msg);
+        if (data?.code === 'ROOM_FULL') {
+          setRoomErrorNotice(msg);
+        }
       });
 
       socket.on('user-joined', (participant: Participant) => {
@@ -751,27 +1240,16 @@ export function RoomView({
           prev.some((p) => p.id === participant.id) ? prev : [...prev, participant]
         );
         if (sfxEnabledRef.current) sfx.join();
+        if (selfIdRef.current) {
+          ensurePeer(participant.id);
+        }
       });
 
       socket.on('user-left', ({ id }: { id: string }) => {
         participantIdsRef.current.delete(id);
         setParticipants((prev) => prev.filter((p) => p.id !== id));
         if (sfxEnabledRef.current) sfx.leave();
-        const pc = peersRef.current.get(id);
-        if (pc) {
-          pc.close();
-          peersRef.current.delete(id);
-        }
-        setRemoteAudioStreams((prev) => {
-          const next = { ...prev };
-          for (const key of Object.keys(next)) {
-            if (key === id || key.startsWith(`${id}:`)) {
-              delete next[key];
-            }
-          }
-          return next;
-        });
-        setRemoteVideoStream((curr) => (curr?.peerId === id ? null : curr));
+        destroyPeer(id);
       });
 
       socket.on('user-status-updated', (updated: Participant) => {
@@ -779,17 +1257,35 @@ export function RoomView({
           prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p))
         );
         if (!updated.sharing) {
-          setRemoteVideoStream((curr) => (curr?.peerId === updated.id ? null : curr));
+          setRemoteVideoStreams((prev) => {
+            if (!(updated.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[updated.id];
+            return next;
+          });
+          setRemoteMediaAudioStreams((prev) => {
+            if (!(updated.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[updated.id];
+            return next;
+          });
+          setRemoteSubtitles((prev) => {
+            if (!(updated.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[updated.id];
+            return next;
+          });
+          setSelectedVideoPeerId((curr) => (curr === updated.id ? null : curr));
         } else {
-          // If the remote peer started sharing and we don't receive the video track within 600ms, request a fresh offer
+          // If the remote peer started sharing and we don't receive video within 700ms, request sync
           window.setTimeout(() => {
-            setRemoteVideoStream((curr) => {
-              if (!curr || curr.peerId !== updated.id) {
+            setRemoteVideoStreams((curr) => {
+              if (!curr[updated.id]) {
                 socket.emit('webrtc-request-renegotiate', { to: updated.id });
               }
               return curr;
             });
-          }, 600);
+          }, 700);
         }
       });
 
@@ -801,63 +1297,100 @@ export function RoomView({
         }
       });
 
+      // W3C Perfect Negotiation: handle incoming offers with glare rollback + ICE queue flush
       socket.on('webrtc-offer', async ({ from, offer }) => {
-        if (!from || !participantIdsRef.current.has(from)) return;
-        const pc = createPeer(from, false);
+        if (!from || !participantIdsRef.current.has(from) || !offer) return;
+        const entry = ensurePeer(from);
+        const { pc } = entry;
         try {
+          const readyForOffer =
+            !entry.makingOffer &&
+            (pc.signalingState === 'stable' || entry.isSettingRemoteAnswerPending);
+          const offerCollision = !readyForOffer;
+
+          entry.ignoreOffer = !entry.polite && offerCollision;
+          if (entry.ignoreOffer) {
+            return;
+          }
+
           await pc.setRemoteDescription(new RTCSessionDescription(offer));
+          await flushPendingIceCandidates(entry);
+
           const answer = await pc.createAnswer();
           if (answer.sdp) answer.sdp = preferStereoOpusSdp(answer.sdp);
           await pc.setLocalDescription(answer);
-          socket.emit('webrtc-answer', { to: from, answer });
+          socket.emit('webrtc-answer', { to: from, answer: pc.localDescription });
         } catch {
-          // Ignore glare
+          // Ignore transient signaling races
         }
       });
 
       socket.on('webrtc-answer', async ({ from, answer }) => {
-        if (!from || !participantIdsRef.current.has(from)) return;
-        const pc = peersRef.current.get(from);
-        if (!pc) return;
+        if (!from || !participantIdsRef.current.has(from) || !answer) return;
+        const entry = peerEntriesRef.current.get(from);
+        if (!entry) return;
+        const { pc } = entry;
+        if (pc.signalingState !== 'have-local-offer') return;
+
+        entry.isSettingRemoteAnswerPending = true;
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(answer));
+          await flushPendingIceCandidates(entry);
         } catch {
           // Ignore invalid state
+        } finally {
+          entry.isSettingRemoteAnswerPending = false;
         }
       });
 
       socket.on('webrtc-ice-candidate', async ({ from, candidate }) => {
-        if (!from || !participantIdsRef.current.has(from)) return;
-        const pc = peersRef.current.get(from);
-        if (!pc || !candidate) return;
+        if (!from || !participantIdsRef.current.has(from) || !candidate) return;
+        const entry = peerEntriesRef.current.get(from);
+        if (!entry) return;
+        const { pc } = entry;
         try {
+          if (!pc.remoteDescription) {
+            if (entry.pendingIceCandidates.length < 100) {
+              entry.pendingIceCandidates.push(candidate);
+            }
+            return;
+          }
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch {
-          // Ignore early candidate
+          if (!entry.ignoreOffer) {
+            // Ignore late/stale candidate errors
+          }
         }
       });
 
       socket.on('webrtc-request-renegotiate', async ({ from }) => {
         if (!from || !participantIdsRef.current.has(from) || !shareStreamRef.current) return;
-        const pc = createPeer(from, false);
-        const existingTrackIds = new Set(
-          pc.getSenders().map((s) => s.track?.id).filter(Boolean) as string[]
-        );
-        for (const track of shareStreamRef.current.getTracks()) {
-          if (!existingTrackIds.has(track.id)) {
-            pc.addTrack(track, shareStreamRef.current);
-          }
-        }
+        const entry = ensurePeer(from);
+        const videoTrack = shareStreamRef.current.getVideoTracks()[0] ?? null;
+        const audioTrack = shareStreamRef.current.getAudioTracks()[0] ?? null;
         try {
-          await tuneVideoSender(
-            pc,
-            streamSettingsRef.current.fps,
-            streamSettingsRef.current.resolution
-          );
-          const offer = await pc.createOffer();
-          if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
-          await pc.setLocalDescription(offer);
-          socket.emit('webrtc-offer', { to: from, offer });
+          await entry.mediaVideoTransceiver.sender.replaceTrack(videoTrack);
+          entry.mediaVideoTransceiver.direction = videoTrack ? 'sendrecv' : 'recvonly';
+          await entry.mediaAudioTransceiver.sender.replaceTrack(audioTrack);
+          entry.mediaAudioTransceiver.direction = audioTrack ? 'sendrecv' : 'recvonly';
+          if (videoTrack) {
+            await tuneVideoSender(
+              entry.pc,
+              streamSettingsRef.current.fps,
+              streamSettingsRef.current.resolution
+            );
+          }
+          if (entry.pc.signalingState === 'stable') {
+            entry.makingOffer = true;
+            try {
+              const offer = await entry.pc.createOffer();
+              if (offer.sdp) offer.sdp = preferStereoOpusSdp(offer.sdp);
+              await entry.pc.setLocalDescription(offer);
+              socket.emit('webrtc-offer', { to: from, offer: entry.pc.localDescription });
+            } finally {
+              entry.makingOffer = false;
+            }
+          }
         } catch {
           // Ignore glare
         }
@@ -880,15 +1413,14 @@ export function RoomView({
       if (pingInterval) clearInterval(pingInterval);
       socketRef.current?.emit('leave-room');
       socketRef.current?.disconnect();
-      peersRef.current.forEach((pc) => pc.close());
-      peersRef.current.clear();
+      resetAllPeers();
       participantIdsRef.current.clear();
       micSessionRef.current?.cleanup();
       micSessionRef.current = null;
       shareStreamRef.current?.getTracks().forEach((t) => t.stop());
       shareStreamRef.current = null;
     };
-  }, [createPeer]);
+  }, [ensurePeer, destroyPeer, resetAllPeers]);
 
   // Hot-swap microphone without tearing down the call or unmuting a muted user
   const prevMicIdRef = useRef<string | undefined>(selectedMicId);
@@ -912,17 +1444,12 @@ export function RoomView({
           newTrack.enabled = !mutedRef.current && !deafenedRef.current;
         }
         const oldSession = micSessionRef.current;
-        const oldTrackId = oldSession?.outputStream.getAudioTracks()[0]?.id;
         micSessionRef.current = newSession;
 
         if (newTrack) {
-          for (const pc of peersRef.current.values()) {
-            const sender = pc
-              .getSenders()
-              .find((s) => s.track?.kind === 'audio' && (!oldTrackId || s.track.id === oldTrackId));
-            if (sender) {
-              await sender.replaceTrack(newTrack).catch(() => {});
-            }
+          for (const entry of peerEntriesRef.current.values()) {
+            await entry.voiceTransceiver.sender.replaceTrack(newTrack).catch(() => {});
+            entry.voiceTransceiver.direction = 'sendrecv';
           }
         }
         oldSession?.cleanup();
@@ -944,17 +1471,13 @@ export function RoomView({
       const nextSession = await createMicSession(nextProfile, selectedMicId || undefined);
       const nextTrack = nextSession.outputStream.getAudioTracks()[0];
       if (nextTrack) {
-        nextTrack.enabled = !muted && !deafened;
+        nextTrack.enabled = !mutedRef.current && !deafenedRef.current;
       }
 
-      const oldTrack = micSessionRef.current?.outputStream.getAudioTracks()[0];
-
-      for (const pc of peersRef.current.values()) {
-        const sender = pc
-          .getSenders()
-          .find((s) => s.track && oldTrack && s.track.id === oldTrack.id);
-        if (sender && nextTrack) {
-          await sender.replaceTrack(nextTrack);
+      for (const entry of peerEntriesRef.current.values()) {
+        if (nextTrack) {
+          await entry.voiceTransceiver.sender.replaceTrack(nextTrack).catch(() => {});
+          entry.voiceTransceiver.direction = 'sendrecv';
         }
       }
 
@@ -1131,83 +1654,93 @@ export function RoomView({
   }, [toggleMute, toggleDeafen, pttEnabled, pttKey, capturingPttKey]);
 
   const stopSharing = useCallback(async () => {
+    broadcastSubtitleCue('');
+
     if (shareStreamRef.current) {
-      const shareTrackIds = new Set(shareStreamRef.current.getTracks().map((t) => t.id));
-      for (const pc of peersRef.current.values()) {
-        pc.getSenders().forEach((sender) => {
-          if (sender.track && shareTrackIds.has(sender.track.id)) {
-            pc.removeTrack(sender);
-          }
-        });
-      }
+      shareStreamRef.current.onaddtrack = null;
       shareStreamRef.current.getTracks().forEach((t) => t.stop());
       shareStreamRef.current = null;
     }
 
-    if (localVideoUrl) {
-      URL.revokeObjectURL(localVideoUrl);
+    await syncShareTracksToAllPeers(null);
+
+    if (localVideoUrlRef.current) {
+      URL.revokeObjectURL(localVideoUrlRef.current);
+      localVideoUrlRef.current = null;
       setLocalVideoUrl(null);
       setLocalVideoName('');
     }
-    if (subtitleUrl) {
-      URL.revokeObjectURL(subtitleUrl);
+    if (subtitleUrlRef.current) {
+      URL.revokeObjectURL(subtitleUrlRef.current);
+      subtitleUrlRef.current = null;
       setSubtitleUrl(null);
     }
 
+    setMediaNotice(null);
     setSharingMode(null);
     socketRef.current?.emit('update-status', { sharing: null });
-    await renegotiateAll();
-  }, [localVideoUrl, subtitleUrl, renegotiateAll]);
+  }, [broadcastSubtitleCue, syncShareTracksToAllPeers]);
 
-  const broadcastShareStream = async (stream: MediaStream, mode: 'screen' | 'video') => {
-    shareStreamRef.current = stream;
-    for (const pc of peersRef.current.values()) {
-      const existingTrackIds = new Set(
-        pc.getSenders().map((s) => s.track?.id).filter(Boolean) as string[]
-      );
-      stream.getTracks().forEach((track) => {
-        if (!existingTrackIds.has(track.id)) {
-          pc.addTrack(track, stream);
+  useEffect(() => {
+    stopSharingRef.current = stopSharing;
+  }, [stopSharing]);
+
+  const broadcastShareStream = useCallback(
+    async (stream: MediaStream, mode: 'screen' | 'video') => {
+      shareStreamRef.current = stream;
+      stream.onaddtrack = () => {
+        if (shareStreamRef.current === stream) {
+          syncShareTracksToAllPeers(stream).catch(() => {});
         }
-      });
-    }
-    setSharingMode(mode);
-    socketRef.current?.emit('update-status', { sharing: mode });
-    await renegotiateAll();
-  };
+      };
+      setSharingMode(mode);
+      socketRef.current?.emit('update-status', { sharing: mode });
+      await syncShareTracksToAllPeers(stream);
+    },
+    [syncShareTracksToAllPeers]
+  );
 
   const startScreenShare = async (config?: ScreenShareConfig) => {
     setShowQualityMenu(false);
-    if (sharingMode) await stopSharing();
+    setMediaNotice(null);
 
     const activeResolution = config?.resolution ?? streamSettings.resolution;
     const activeFps = config?.fps ?? streamSettings.fps;
     const activeSurface = config?.surface ?? 'monitor';
     const shareAudio = config?.shareAudio ?? true;
 
-    setStreamSettings({ resolution: activeResolution, fps: activeFps });
-    streamSettingsRef.current = { resolution: activeResolution, fps: activeFps };
-
     const height = activeResolution === '1080p' ? 1080 : 720;
     const width = activeResolution === '1080p' ? 1920 : 1280;
 
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
+      // systemAudio and selfBrowserSurface MUST be at the root of DisplayMediaStreamOptions
+      const displayOptions = {
         video: {
           width: { ideal: width },
           height: { ideal: height },
           frameRate: { ideal: activeFps, max: activeFps },
           displaySurface: activeSurface,
-        } as MediaTrackConstraints & { displaySurface?: string },
+        },
         audio: shareAudio
-          ? ({
+          ? {
               echoCancellation: false,
               noiseSuppression: false,
               autoGainControl: false,
-              systemAudio: 'include',
-            } as MediaTrackConstraints & { systemAudio?: string })
+            }
           : false,
-      });
+        ...(shareAudio ? { systemAudio: 'include' } : {}),
+        selfBrowserSurface: 'exclude',
+      } as DisplayMediaStreamOptions;
+
+      const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+
+      // Only stop previous share AFTER picker succeeds so cancelling keeps current share alive
+      if (sharingMode) {
+        await stopSharingRef.current();
+      }
+
+      setStreamSettings({ resolution: activeResolution, fps: activeFps });
+      streamSettingsRef.current = { resolution: activeResolution, fps: activeFps };
 
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
@@ -1219,13 +1752,13 @@ export function RoomView({
           })
           .catch(() => {});
         videoTrack.onended = () => {
-          stopSharing();
+          stopSharingRef.current().catch(() => {});
         };
       }
 
       await broadcastShareStream(stream, 'screen');
     } catch {
-      // User cancelled picker
+      // User cancelled picker or permission denied
     }
   };
 
@@ -1245,12 +1778,68 @@ export function RoomView({
     }
   }, [remoteVideoStream, watchingRemoteVideo]);
 
+  // Listen to host's <video> TextTrack cues and broadcast active subtitles via RTCDataChannel
+  useEffect(() => {
+    if (sharingMode !== 'video' || !subtitleUrl) {
+      broadcastSubtitleCue('');
+      return;
+    }
+    const videoEl = localFileVideoRef.current;
+    if (!videoEl) return;
+
+    let activeTrack: TextTrack | null = null;
+    const handleCueChange = () => {
+      if (!activeTrack) return;
+      const cues = activeTrack.activeCues;
+      if (!cues || cues.length === 0) {
+        broadcastSubtitleCue('');
+        return;
+      }
+      const lines: string[] = [];
+      for (let i = 0; i < cues.length; i++) {
+        const cue = cues[i] as VTTCue;
+        if (cue && typeof cue.text === 'string' && cue.text.trim()) {
+          lines.push(cue.text.trim());
+        }
+      }
+      broadcastSubtitleCue(lines.join('\n'));
+    };
+
+    const bindTracks = () => {
+      const tracks = videoEl.textTracks;
+      if (!tracks || tracks.length === 0) return;
+      const target = tracks[tracks.length - 1];
+      if (activeTrack && activeTrack !== target) {
+        activeTrack.oncuechange = null;
+      }
+      activeTrack = target;
+      activeTrack.mode = 'showing';
+      activeTrack.oncuechange = handleCueChange;
+      handleCueChange();
+    };
+
+    const onAddTrack = () => bindTracks();
+    videoEl.textTracks.addEventListener?.('addtrack', onAddTrack);
+    const bindTimer = window.setTimeout(bindTracks, 120);
+    bindTracks();
+
+    return () => {
+      window.clearTimeout(bindTimer);
+      videoEl.textTracks.removeEventListener?.('addtrack', onAddTrack);
+      if (activeTrack) {
+        activeTrack.oncuechange = null;
+      }
+      broadcastSubtitleCue('');
+    };
+  }, [sharingMode, subtitleUrl, broadcastSubtitleCue]);
+
   const handleLocalFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
     if (sharingMode) await stopSharing();
+    setMediaNotice(null);
 
     const url = URL.createObjectURL(file);
     setLocalVideoUrl(url);
@@ -1258,17 +1847,41 @@ export function RoomView({
     setSharingMode('video');
   };
 
-  const handleLocalVideoLoaded = async () => {
+  const handleLocalVideoReady = async () => {
     const videoEl = localFileVideoRef.current as
-      | (HTMLVideoElement & { captureStream?: () => MediaStream })
+      | (HTMLVideoElement & {
+          captureStream?: () => MediaStream;
+          mozCaptureStream?: () => MediaStream;
+        })
       | null;
-    if (!videoEl || !videoEl.captureStream || shareStreamRef.current) return;
+    if (!videoEl) return;
+
+    applySinkIdSafe(videoEl, selectedOutputId);
+
+    if (shareStreamRef.current) return;
+
+    const captureFn = videoEl.captureStream || videoEl.mozCaptureStream;
+    if (!captureFn) {
+      setMediaNotice(
+        'Este navegador não suporta transmissão direta de arquivo local (captureStream indisponível).'
+      );
+      return;
+    }
 
     try {
-      const stream = videoEl.captureStream();
+      const stream = captureFn.call(videoEl);
+      if (stream.getTracks().length === 0) {
+        // Wait for tracks to arrive on play/addtrack
+        stream.onaddtrack = () => {
+          if (!shareStreamRef.current && stream.getTracks().length > 0) {
+            broadcastShareStream(stream, 'video').catch(() => {});
+          }
+        };
+        return;
+      }
       await broadcastShareStream(stream, 'video');
     } catch {
-      // Fallback to local playback
+      setMediaNotice('Não foi possível capturar o stream deste vídeo.');
     }
   };
 
@@ -1276,10 +1889,19 @@ export function RoomView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const text = await file.text();
-    if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
-    const isVtt = file.name.toLowerCase().endsWith('.vtt');
-    setSubtitleUrl(srtToVttBlobUrl(text, isVtt));
+
+    try {
+      const { vttUrl } = await parseSubtitleFile(file);
+      if (subtitleUrlRef.current) {
+        URL.revokeObjectURL(subtitleUrlRef.current);
+      }
+      setMediaNotice(null);
+      setSubtitleUrl(vttUrl);
+    } catch (err) {
+      setMediaNotice(
+        err instanceof Error ? err.message : 'Não foi possível carregar o arquivo de legenda.'
+      );
+    }
   };
 
   const handleSendMessage = (e: React.FormEvent) => {
@@ -1430,22 +2052,69 @@ export function RoomView({
         className="hidden"
       />
 
-      {/* Remote Audio Players */}
-      {Object.entries(remoteAudioStreams).map(([streamKey, stream]) => {
-        const peerId = streamKey.split(':')[0];
+      {/* Remote Voice Audio Players (isolated from media/stream audio) */}
+      {Object.entries(remoteVoiceStreams).map(([peerId, stream]) => {
         const peer = participants.find((p) => p.id === peerId);
         const volKey = peer ? volStorageKey(peer.name) : peerId;
         const vol = volumes[volKey] ?? volumes[peerId] ?? 100;
         return (
           <RemoteAudio
-            key={streamKey}
+            key={`voice:${peerId}`}
             stream={stream}
             volume={vol}
             deafened={deafened}
             outputDeviceId={selectedOutputId}
+            onAutoplayBlocked={() => setAutoplayBlocked(true)}
           />
         );
       })}
+
+      {/* Remote Media/Stream Audio Players (independent volume + silenced when not watching) */}
+      {Object.entries(remoteMediaAudioStreams).map(([peerId, stream]) => {
+        const isAudible =
+          !deafened && watchingRemoteVideo && activeVideoPeerId === peerId;
+        return (
+          <RemoteAudio
+            key={`media:${peerId}`}
+            stream={stream}
+            volume={mediaVolume}
+            deafened={!isAudible}
+            outputDeviceId={selectedOutputId}
+            onAutoplayBlocked={() => setAutoplayBlocked(true)}
+          />
+        );
+      })}
+
+      {/* Autoplay unlock / Room Error / Media Notice banners */}
+      {autoplayBlocked && (
+        <div className="flex items-center justify-between gap-3 bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 text-xs text-amber-200">
+          <span>O navegador pausou o áudio automaticamente. Clique para liberar o som da chamada.</span>
+          <button
+            type="button"
+            onClick={() => {
+              resumeSharedRemoteAudioContext().then(() => setAutoplayBlocked(false));
+            }}
+            className="shrink-0 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-black hover:bg-amber-400 cursor-pointer"
+          >
+            Ativar Áudio
+          </button>
+        </div>
+      )}
+      {(roomErrorNotice || mediaNotice) && (
+        <div className="flex items-center justify-between gap-3 bg-rose-500/15 border-b border-rose-500/30 px-4 py-2 text-xs text-rose-200">
+          <span>{roomErrorNotice || mediaNotice}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setRoomErrorNotice(null);
+              setMediaNotice(null);
+            }}
+            className="shrink-0 rounded p-0.5 text-rose-300 hover:text-white cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Slim OLED Top Header */}
       <header className="relative flex h-13 shrink-0 items-center justify-between border-b border-[var(--kave-border-subtle)] bg-[var(--kave-sidebar)] px-3 sm:px-4">
@@ -1563,6 +2232,12 @@ export function RoomView({
                       {connStats
                         ? `${formatBitrate(connStats.audioBitrateKbps)} • ${connStats.audioPacketsLost} pkt`
                         : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-zinc-400">
+                    <span>Relay TURN</span>
+                    <span className={`font-mono ${hasTurnRelay ? 'text-emerald-400' : 'text-zinc-400'}`}>
+                      {hasTurnRelay ? 'Ativo' : 'STUN P2P'}
                     </span>
                   </div>
 
@@ -1724,11 +2399,25 @@ export function RoomView({
                   controls
                   autoPlay
                   playsInline
-                  onLoadedMetadata={handleLocalVideoLoaded}
+                  muted={deafened}
+                  onLoadedMetadata={handleLocalVideoReady}
+                  onCanPlay={handleLocalVideoReady}
+                  onPlaying={handleLocalVideoReady}
+                  onError={() =>
+                    setMediaNotice(
+                      'Não foi possível reproduzir este arquivo de vídeo (codec incompatível, ex.: AC-3/DTS/HEVC 10-bit).'
+                    )
+                  }
                   className="h-full w-full object-contain"
                 >
                   {subtitleUrl && (
-                    <track label="Legenda" kind="subtitles" src={subtitleUrl} default />
+                    <track
+                      key={subtitleUrl}
+                      label="Legenda"
+                      kind="subtitles"
+                      src={subtitleUrl}
+                      default
+                    />
                   )}
                 </video>
                 <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full bg-black/85 px-3.5 py-1 text-xs text-zinc-200 border border-white/[0.1]">
@@ -1740,7 +2429,7 @@ export function RoomView({
                     title="Carregar legenda .srt ou .vtt"
                   >
                     <Subtitles className="h-3 w-3" />
-                    Legenda
+                    {subtitleUrl ? 'Trocar Legenda' : 'Legenda'}
                   </button>
                 </div>
               </div>
@@ -1757,24 +2446,112 @@ export function RoomView({
                   autoPlay
                   playsInline
                   muted
-                  controls
                   className="h-full w-full object-contain"
                 />
-                <button
-                  type="button"
-                  onClick={() => setWatchingRemoteVideo(false)}
-                  className="absolute top-3 left-3 z-20 flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-black/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-[#ef4444] hover:border-transparent transition-colors cursor-pointer"
-                  title="Ocultar compartilhamento de tela"
-                >
-                  <EyeOff className="h-3.5 w-3.5" />
-                  Parar de ver
-                </button>
+
+                {/* Top-left controls: Stop watching + multi-stream switcher */}
+                <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setWatchingRemoteVideo(false)}
+                    className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-black/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-[#ef4444] hover:border-transparent transition-colors cursor-pointer"
+                    title="Ocultar e silenciar transmissão"
+                  >
+                    <EyeOff className="h-3.5 w-3.5" />
+                    Parar de ver
+                  </button>
+                  {remoteVideoPeerIds.length > 1 &&
+                    remoteVideoPeerIds.map((pid) => {
+                      const peerName =
+                        participants.find((p) => p.id === pid)?.name || 'Transmissão';
+                      const active = pid === activeVideoPeerId;
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          onClick={() => setSelectedVideoPeerId(pid)}
+                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'border-indigo-400/60 bg-indigo-500/30 text-white'
+                              : 'border-white/[0.1] bg-black/80 text-zinc-300 hover:text-white'
+                          }`}
+                        >
+                          {peerName}
+                        </button>
+                      );
+                    })}
+                </div>
+
+                {/* Top-right stats */}
                 {connStats?.videoInbound && connStats.videoInbound.height > 0 && (
                   <div className="pointer-events-none absolute top-3 right-3 rounded-full border border-white/[0.1] bg-black/80 px-3 py-1 font-mono text-[11px] text-zinc-300">
                     {connStats.videoInbound.height}p • {connStats.videoInbound.fps}fps •{' '}
                     {formatBitrate(connStats.videoInbound.bitrateKbps)}
                   </div>
                 )}
+
+                {/* Remote Subtitle Overlay (synced via RTCDataChannel) */}
+                {showRemoteSubtitles &&
+                  activeVideoPeerId &&
+                  remoteSubtitles[activeVideoPeerId] && (
+                    <div className="pointer-events-none absolute bottom-16 left-1/2 z-20 max-w-[85%] -translate-x-1/2 rounded-lg bg-black/75 px-4 py-1.5 text-center font-medium text-white shadow-lg whitespace-pre-line">
+                      <span
+                        className={
+                          subtitleSize === 'sm'
+                            ? 'text-sm leading-snug'
+                            : subtitleSize === 'lg'
+                            ? 'text-2xl leading-snug'
+                            : 'text-lg leading-snug'
+                        }
+                      >
+                        {remoteSubtitles[activeVideoPeerId]}
+                      </span>
+                    </div>
+                  )}
+
+                {/* Bottom-right independent Media Volume + Subtitle controls */}
+                <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2 rounded-full border border-white/[0.12] bg-black/85 px-3 py-1.5 text-xs text-zinc-200">
+                  <Volume2 className="h-3.5 w-3.5 text-indigo-300 shrink-0" />
+                  <span className="hidden sm:inline text-[11px] text-zinc-400">Mídia</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={200}
+                    value={mediaVolume}
+                    onChange={(e) => setMediaVolume(Number(e.target.value))}
+                    title="Volume independente da transmissão (0%–200%)"
+                    className="h-1.5 w-20 accent-indigo-500 cursor-pointer"
+                  />
+                  <span className="w-9 text-right font-mono text-[10px] text-zinc-400">
+                    {mediaVolume}%
+                  </span>
+                  <div className="h-3.5 w-px bg-white/[0.12]" />
+                  <button
+                    type="button"
+                    onClick={() => setShowRemoteSubtitles((v) => !v)}
+                    className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                      showRemoteSubtitles
+                        ? 'bg-indigo-500/25 text-indigo-200'
+                        : 'text-zinc-500 hover:text-zinc-300'
+                    }`}
+                    title="Mostrar/ocultar legendas"
+                  >
+                    <Subtitles className="h-3.5 w-3.5" />
+                    CC
+                  </button>
+                  {showRemoteSubtitles && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSubtitleSize((s) => (s === 'sm' ? 'md' : s === 'md' ? 'lg' : 'sm'))
+                      }
+                      className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 hover:bg-white/[0.16] cursor-pointer"
+                      title="Alterar tamanho da legenda"
+                    >
+                      {subtitleSize === 'sm' ? 'P' : subtitleSize === 'lg' ? 'G' : 'M'}
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               /* Discord-Style AMOLED Participant Call Grid */
@@ -1844,12 +2621,13 @@ export function RoomView({
                           )}
                         </div>
 
-                        {(p.sharing || remoteVideoStream?.peerId === p.id) && (
+                        {(p.sharing || Boolean(remoteVideoStreams[p.id])) && (
                           <button
                             type="button"
                             onClick={() => {
+                              setSelectedVideoPeerId(p.id);
                               setWatchingRemoteVideo(true);
-                              if (remoteVideoStream?.peerId !== p.id) {
+                              if (!remoteVideoStreams[p.id]) {
                                 socketRef.current?.emit('webrtc-request-renegotiate', {
                                   to: p.id,
                                 });
