@@ -41,6 +41,11 @@ if (fs.existsSync(envPath)) {
 const isProd = process.env.NODE_ENV === 'production';
 
 const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
+const GOOGLE_DESKTOP_CLIENT_ID = (process.env.GOOGLE_DESKTOP_CLIENT_ID || '').trim();
+const GOOGLE_DESKTOP_CLIENT_SECRET = (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || '').trim();
+const GOOGLE_ALLOWED_AUDIENCES = Array.from(
+  new Set([GOOGLE_CLIENT_ID, GOOGLE_DESKTOP_CLIENT_ID].filter(Boolean))
+);
 if (!GOOGLE_CLIENT_ID) {
   if (isProd) {
     console.error('[kave-auth] FATAL: GOOGLE_CLIENT_ID obrigatório em produção.');
@@ -50,6 +55,14 @@ if (!GOOGLE_CLIENT_ID) {
     '[kave-auth] AVISO: GOOGLE_CLIENT_ID não configurado no .env. O login com Google ficará indisponível até ser definido.'
   );
 }
+
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+const TURN_TTL_SEC = Math.min(86400, Math.max(300, Number(process.env.TURN_TTL_SEC) || 43200));
+const MAX_ROOM_PARTICIPANTS = 10;
 
 const RAW_JWT_SECRET = (process.env.JWT_SECRET || '').trim();
 if (isProd && RAW_JWT_SECRET.length < 32) {
@@ -292,6 +305,85 @@ function setSessionCookie(res, token) {
   });
 }
 
+async function verifyGoogleIdTokenAndIssueSession(credential, res) {
+  const { payload } = await jwtVerify(credential, GOOGLE_JWKS, {
+    issuer: ['accounts.google.com', 'https://accounts.google.com'],
+    audience: GOOGLE_ALLOWED_AUDIENCES,
+  });
+
+  if (payload.email_verified === false) {
+    return res.status(401).json({ error: 'E-mail da conta Google não verificado.' });
+  }
+
+  const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  const name =
+    typeof payload.name === 'string' && payload.name.trim()
+      ? payload.name.trim().slice(0, 24)
+      : email.split('@')[0]?.slice(0, 24) || 'Usuário';
+  const picture = typeof payload.picture === 'string' ? payload.picture.trim() : null;
+
+  if (!sub || !email) {
+    return res.status(401).json({ error: 'Token do Google inválido (sub/email ausente).' });
+  }
+
+  const now = Date.now();
+  let user = usersByGoogleSub.get(sub);
+  if (!user) {
+    user = {
+      id: crypto.randomUUID(),
+      google_sub: sub,
+      email,
+      name,
+      avatar_url: picture,
+      onboarding_completed: false,
+      created_at: now,
+      updated_at: now,
+    };
+    usersById.set(user.id, user);
+    usersByGoogleSub.set(sub, user);
+  } else {
+    user.email = email;
+    if (!user.name) user.name = name;
+    if (picture) user.avatar_url = picture;
+    user.updated_at = now;
+  }
+
+  saveUsersToDisk();
+
+  if (!usersDirectory.has(user.id)) {
+    usersDirectory.set(user.id, {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      avatarUrl: user.avatar_url || '',
+      sockets: new Set(),
+      lastSeen: now,
+    });
+  } else {
+    const dirUser = usersDirectory.get(user.id);
+    dirUser.name = user.name;
+    dirUser.email = user.email;
+    if (user.avatar_url) dirUser.avatarUrl = user.avatar_url;
+  }
+
+  const sessionToken = await new SignJWT({
+    sub: user.id,
+    google_sub: user.google_sub,
+  })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime('30d')
+    .sign(SESSION_SECRET);
+
+  setSessionCookie(res, sessionToken);
+
+  return res.json({
+    user: toPublicAuthUser(user),
+    token: sessionToken,
+  });
+}
+
 // POST /auth/google — Verify Google id_token via JWKS, upsert user by google_sub, issue 30d JWT cookie
 app.post('/auth/google', async (req, res) => {
   if (!GOOGLE_CLIENT_ID) {
@@ -306,97 +398,200 @@ app.post('/auth/google', async (req, res) => {
   }
 
   try {
-    const { payload } = await jwtVerify(credential, GOOGLE_JWKS, {
-      issuer: ['accounts.google.com', 'https://accounts.google.com'],
-      audience: GOOGLE_CLIENT_ID,
-    });
-
-    const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
-    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
-    const name =
-      typeof payload.name === 'string' && payload.name.trim()
-        ? payload.name.trim().slice(0, 24)
-        : email.split('@')[0]?.slice(0, 24) || 'Usuário';
-    const picture = typeof payload.picture === 'string' ? payload.picture.trim() : null;
-
-    if (!sub || !email) {
-      return res.status(401).json({ error: 'Token do Google inválido (sub/email ausente).' });
-    }
-
-    const now = Date.now();
-    let user = usersByGoogleSub.get(sub);
-    if (!user) {
-      user = {
-        id: crypto.randomUUID(),
-        google_sub: sub,
-        email,
-        name,
-        avatar_url: picture,
-        onboarding_completed: false,
-        created_at: now,
-        updated_at: now,
-      };
-      usersById.set(user.id, user);
-      usersByGoogleSub.set(sub, user);
-    } else {
-      user.email = email;
-      user.name = name || user.name;
-      if (picture) user.avatar_url = picture;
-      user.updated_at = now;
-    }
-
-    saveUsersToDisk();
-
-    if (!usersDirectory.has(user.id)) {
-      usersDirectory.set(user.id, {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        avatarUrl: user.avatar_url || '',
-        sockets: new Set(),
-        lastSeen: now,
-      });
-    } else {
-      const dirUser = usersDirectory.get(user.id);
-      dirUser.name = user.name;
-      dirUser.email = user.email;
-      if (user.avatar_url) dirUser.avatarUrl = user.avatar_url;
-    }
-
-    const sessionToken = await new SignJWT({
-      sub: user.id,
-      google_sub: user.google_sub,
-    })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('30d')
-      .sign(SESSION_SECRET);
-
-    setSessionCookie(res, sessionToken);
-
-    return res.json({
-      user: toPublicAuthUser(user),
-      token: sessionToken,
-    });
+    return await verifyGoogleIdTokenAndIssueSession(credential, res);
   } catch (err) {
     console.error('[kave-auth] Google token verification failed:', err?.message || err);
     return res.status(401).json({ error: 'Falha na verificação da conta Google.' });
   }
 });
 
+// POST /auth/google/desktop — RFC 8252 OAuth Desktop code + PKCE exchange
+app.post('/auth/google/desktop', async (req, res) => {
+  const desktopClientId = GOOGLE_DESKTOP_CLIENT_ID || GOOGLE_CLIENT_ID;
+  if (!desktopClientId) {
+    return res.status(503).json({
+      error: 'GOOGLE_CLIENT_ID não configurado no servidor (.env).',
+    });
+  }
+
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const codeVerifier = typeof req.body?.codeVerifier === 'string' ? req.body.codeVerifier.trim() : '';
+  const redirectUri = typeof req.body?.redirectUri === 'string' ? req.body.redirectUri.trim() : '';
+
+  if (!code || !codeVerifier || !redirectUri) {
+    return res.status(400).json({ error: 'Parâmetros OAuth Desktop incompletos.' });
+  }
+
+  // Strictly validate loopback redirect_uri per RFC 8252 Section 7.3
+  let parsedRedirect;
+  try {
+    parsedRedirect = new URL(redirectUri);
+  } catch {
+    return res.status(400).json({ error: 'redirectUri inválido.' });
+  }
+  const isLoopbackHost =
+    parsedRedirect.hostname === '127.0.0.1' ||
+    parsedRedirect.hostname === 'localhost' ||
+    parsedRedirect.hostname === '[::1]';
+  if (parsedRedirect.protocol !== 'http:' || !isLoopbackHost || !parsedRedirect.port) {
+    return res.status(400).json({ error: 'redirectUri deve apontar para loopback local.' });
+  }
+
+  try {
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: desktopClientId,
+      code,
+      code_verifier: codeVerifier,
+      redirect_uri: redirectUri,
+    });
+    if (GOOGLE_DESKTOP_CLIENT_SECRET) {
+      form.set('client_secret', GOOGLE_DESKTOP_CLIENT_SECRET);
+    }
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const tokenData = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || typeof tokenData.id_token !== 'string') {
+      console.error('[kave-auth] Desktop token exchange failed:', tokenData?.error || tokenRes.status);
+      return res.status(401).json({
+        error:
+          tokenData?.error_description ||
+          'Falha ao trocar o código OAuth com o Google. Verifique as credenciais Desktop.',
+      });
+    }
+
+    return await verifyGoogleIdTokenAndIssueSession(tokenData.id_token, res);
+  } catch (err) {
+    console.error('[kave-auth] Desktop OAuth error:', err?.message || err);
+    return res.status(401).json({ error: 'Falha na autenticação Google Desktop.' });
+  }
+});
+
 // GET /auth/me — Restore session from HttpOnly cookie or Bearer token
 app.get('/auth/me', async (req, res) => {
   const user = await getAuthenticatedUser(req);
+  const desktopClientId = GOOGLE_DESKTOP_CLIENT_ID || GOOGLE_CLIENT_ID || null;
   if (!user) {
     return res.status(401).json({
       error: 'Não autenticado.',
       googleClientId: GOOGLE_CLIENT_ID || null,
+      googleDesktopClientId: desktopClientId,
     });
   }
   return res.json({
     user: toPublicAuthUser(user),
     googleClientId: GOOGLE_CLIENT_ID || null,
+    googleDesktopClientId: desktopClientId,
   });
+});
+
+// GET /rtc/ice-servers — Authenticated ICE/TURN server configuration (free TURN tiers + STUN)
+async function buildIceServersForUser(userId) {
+  const iceServers = [...DEFAULT_STUN_SERVERS];
+  let hasTurn = false;
+
+  // Option 1: Cloudflare Calls TURN (free tier: 1 TB/month)
+  const cfKeyId = (process.env.CLOUDFLARE_TURN_KEY_ID || '').trim();
+  const cfToken = (process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
+  if (cfKeyId && cfToken) {
+    try {
+      const cfRes = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: TURN_TTL_SEC }),
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (cfRes.ok) {
+        const cfData = await cfRes.json();
+        const list = Array.isArray(cfData?.iceServers)
+          ? cfData.iceServers
+          : cfData?.iceServers
+            ? [cfData.iceServers]
+            : [];
+        if (list.length > 0) {
+          iceServers.push(...list);
+          hasTurn = true;
+        }
+      }
+    } catch (err) {
+      console.warn('[kave-rtc] Cloudflare TURN fetch failed, falling back:', err?.message || err);
+    }
+  }
+
+  // Option 2: coturn / TURN REST API (ephemeral HMAC-SHA1 credentials)
+  const turnUrls = (process.env.TURN_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const turnSecret = (process.env.TURN_SECRET || '').trim();
+  if (!hasTurn && turnUrls.length > 0 && turnSecret) {
+    const expiry = Math.floor(Date.now() / 1000) + TURN_TTL_SEC;
+    const username = `${expiry}:${userId}`;
+    const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
+    iceServers.push({
+      urls: turnUrls,
+      username,
+      credential,
+    });
+    hasTurn = true;
+  }
+
+  // Option 3: Metered.ca OpenRelay (free tier)
+  const meteredApp = (process.env.METERED_APP_NAME || '').trim();
+  const meteredKey = (process.env.METERED_API_KEY || '').trim();
+  if (!hasTurn && meteredApp && meteredKey) {
+    try {
+      const mRes = await fetch(
+        `https://${encodeURIComponent(meteredApp)}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (mRes.ok) {
+        const mList = await mRes.json();
+        if (Array.isArray(mList) && mList.length > 0) {
+          iceServers.push(...mList);
+          hasTurn = true;
+        }
+      }
+    } catch (err) {
+      console.warn('[kave-rtc] Metered TURN fetch failed, falling back:', err?.message || err);
+    }
+  }
+
+  // Option 4: Static free TURN credentials (e.g. OpenRelay / ExpressTURN)
+  const turnUsername = (process.env.TURN_USERNAME || '').trim();
+  const turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+  if (!hasTurn && turnUrls.length > 0 && turnUsername && turnCredential) {
+    iceServers.push({
+      urls: turnUrls,
+      username: turnUsername,
+      credential: turnCredential,
+    });
+    hasTurn = true;
+  }
+
+  return { iceServers, ttl: TURN_TTL_SEC, hasTurn };
+}
+
+app.get('/rtc/ice-servers', async (req, res) => {
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Não autenticado.' });
+  }
+  const config = await buildIceServersForUser(user.id);
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json(config);
 });
 
 // POST /auth/logout — Clear session cookie
@@ -849,6 +1044,20 @@ io.on('connection', (socket) => {
       }
     }
 
+    // Enforce max participants per call (foco inicial: até 10 pessoas)
+    const targetRoomBeforeJoin = rooms.get(cleanRoomId);
+    if (
+      targetRoomBeforeJoin &&
+      !targetRoomBeforeJoin.participants.has(socket.id) &&
+      targetRoomBeforeJoin.participants.size >= MAX_ROOM_PARTICIPANTS
+    ) {
+      socket.emit('room-error', {
+        code: 'ROOM_FULL',
+        error: `A sala atingiu o limite máximo de ${MAX_ROOM_PARTICIPANTS} participantes.`,
+      });
+      return;
+    }
+
     // Leave previous room if any
     handleLeave();
 
@@ -1259,6 +1468,12 @@ io.on('connection', (socket) => {
           }).filter(Boolean)
         : [];
 
+    const creatorUser = usersDirectory.get(authUserId);
+    if (creatorUser && !rawMembers.some((m) => m && m.id === authUserId)) {
+      rawMembers.unshift(toPublicUser(creatorUser));
+    }
+
+    const now = Date.now();
     for (const m of rawMembers) {
       if (m && typeof m.id === 'string' && m.id !== authUserId && usersDirectory.has(m.id)) {
         deliverOrQueue(m.id, 'group:created', {
@@ -1266,12 +1481,13 @@ io.on('connection', (socket) => {
           name: cleanName,
           members: rawMembers,
           createdBy: authUserId,
-          timestamp: Date.now(),
+          createdAt: now,
+          timestamp: now,
         });
       }
     }
 
-    safeCb(cb, { ok: true });
+    safeCb(cb, { ok: true, id, members: rawMembers, createdAt: now });
   });
 
   safeOn('dm:send', (rawPayload, cb) => {
@@ -1588,6 +1804,59 @@ io.on('connection', (socket) => {
     safeCb(cb, { ok: true, server: publicSrv });
   });
 
+  safeOn('server:leave', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
+    if (!srv) {
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
+      return;
+    }
+    if (!srv.memberUserIds.has(authUserId)) {
+      safeCb(cb, { ok: true, serverId: srv.id });
+      return;
+    }
+    if (srv.ownerId && srv.ownerId === authUserId) {
+      safeCb(cb, {
+        ok: false,
+        error: 'O criador não pode sair do servidor. Exclua-o nas configurações.',
+      });
+      return;
+    }
+
+    srv.memberUserIds.delete(authUserId);
+    srv.members.delete(authUserId);
+    saveServersToDisk();
+
+    // Kick all sockets of this user from the server's text and voice rooms
+    const userDir = usersDirectory.get(authUserId);
+    const userSockets = userDir ? Array.from(userDir.sockets) : [socket.id];
+    for (const sid of userSockets) {
+      const s = io.sockets.sockets.get(sid);
+      if (s) {
+        s.leave(`server:${srv.id}`);
+      }
+      if (socketRoomMap.get(sid) === srv.voiceRoomId) {
+        const vRoom = rooms.get(srv.voiceRoomId);
+        if (vRoom) {
+          vRoom.participants.delete(sid);
+          socketRoomMap.delete(sid);
+          if (s) {
+            s.to(srv.voiceRoomId).emit('user-left', { id: sid });
+            s.leave(srv.voiceRoomId);
+            s.emit('room-closed', { roomId: srv.voiceRoomId, reason: 'server-left' });
+          }
+          if (vRoom.participants.size === 0) {
+            rooms.delete(srv.voiceRoomId);
+          }
+        }
+      }
+    }
+
+    syncServerVoiceState(srv.voiceRoomId, { clearMessagesIfEmpty: true });
+    broadcastServerMembers(srv);
+    safeCb(cb, { ok: true, serverId: srv.id });
+  });
+
   safeOn('server:delete', (rawPayload, cb) => {
     const payload = isPlainObject(rawPayload) ? rawPayload : {};
     const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
@@ -1598,6 +1867,20 @@ io.on('connection', (socket) => {
     if (!srv.ownerId || authUserId !== srv.ownerId) {
       safeCb(cb, { ok: false, error: 'Apenas o criador pode excluir o servidor.' });
       return;
+    }
+
+    // Close active voice room for this server and expel all voice participants
+    const voiceRoom = rooms.get(srv.voiceRoomId);
+    if (voiceRoom) {
+      io.to(srv.voiceRoomId).emit('room-closed', {
+        roomId: srv.voiceRoomId,
+        reason: 'server-deleted',
+      });
+      for (const sid of voiceRoom.participants.keys()) {
+        socketRoomMap.delete(sid);
+      }
+      io.socketsLeave(srv.voiceRoomId);
+      rooms.delete(srv.voiceRoomId);
     }
 
     fixedServers.delete(srv.id);

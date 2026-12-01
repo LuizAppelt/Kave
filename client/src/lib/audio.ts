@@ -23,19 +23,32 @@ export async function createMicSession(
 ): Promise<MicSession> {
   const isIsolated = profile === 'voice-isolation';
 
-  const audioConstraints: MediaTrackConstraints = {
+  const baseConstraints: MediaTrackConstraints = {
     echoCancellation: isIsolated,
     noiseSuppression: isIsolated,
     autoGainControl: isIsolated,
-    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
   };
 
-  const rawStream = await navigator.mediaDevices.getUserMedia({
-    audio: audioConstraints,
-    video: false,
-  });
+  let rawStream: MediaStream;
+  try {
+    rawStream = await navigator.mediaDevices.getUserMedia({
+      audio: deviceId
+        ? { ...baseConstraints, deviceId: { ideal: deviceId } }
+        : baseConstraints,
+      video: false,
+    });
+  } catch {
+    // Fallback to default system microphone if saved device was unplugged
+    rawStream = await navigator.mediaDevices.getUserMedia({
+      audio: baseConstraints,
+      video: false,
+    });
+  }
 
   const audioCtx = new AudioContext({ latencyHint: 'interactive' });
+  if (audioCtx.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
   const source = audioCtx.createMediaStreamSource(rawStream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 256;
@@ -104,11 +117,14 @@ export async function createMicSession(
 }
 
 /**
- * Enhances WebRTC SDP for stereo / high-quality audio when streaming movies/screens.
+ * Enhances WebRTC SDP for Opus dynamically (detects Opus PT from a=rtpmap).
  */
 export function preferStereoOpusSdp(sdp: string): string {
+  const match = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+  const pt = match ? match[1] : '111';
+  const fmtpRe = new RegExp(`a=fmtp:${pt} ((?!.*stereo=1).*)`, 'g');
   return sdp.replace(
-    /a=fmtp:111 ((?!.*stereo=1).*)/g,
-    'a=fmtp:111 $1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000'
+    fmtpRe,
+    `a=fmtp:${pt} $1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000`
   );
 }

@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
+import { ExternalLink, RefreshCw } from 'lucide-react';
 import { KaveCubeIcon } from './KaveLogo';
-import { loginWithGoogleCredential, type AuthUser } from '../lib/auth';
+import {
+  loginWithGoogleCredential,
+  loginWithGoogleDesktopCode,
+  type AuthUser,
+} from '../lib/auth';
+import { isTauriEnv, startDesktopGoogleOAuth } from '../lib/tauri';
 
 declare global {
   interface Window {
@@ -32,6 +38,7 @@ declare global {
 
 interface LoginScreenProps {
   googleClientId: string | null;
+  googleDesktopClientId?: string | null;
   onAuthenticated: (user: AuthUser) => void;
 }
 
@@ -47,11 +54,7 @@ function loadGoogleIdentityScript(): Promise<void> {
       'script[src="https://accounts.google.com/gsi/client"]'
     );
     if (existing) {
-      existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('GSI load error')), {
-        once: true,
-      });
-      return;
+      existing.remove();
     }
 
     const script = document.createElement('script');
@@ -59,23 +62,35 @@ function loadGoogleIdentityScript(): Promise<void> {
     script.async = true;
     script.defer = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Falha ao carregar Google Identity Services.'));
+    script.onerror = () => {
+      script.remove();
+      gsiLoadPromise = null;
+      reject(new Error('Falha ao carregar Google Identity Services.'));
+    };
     document.head.appendChild(script);
   });
 
   return gsiLoadPromise;
 }
 
-export function LoginScreen({ googleClientId, onAuthenticated }: LoginScreenProps) {
+export function LoginScreen({
+  googleClientId,
+  googleDesktopClientId,
+  onAuthenticated,
+}: LoginScreenProps) {
+  const isDesktop = isTauriEnv();
+  const effectiveDesktopClientId = googleDesktopClientId || googleClientId;
+
   const buttonContainerRef = useRef<HTMLDivElement | null>(null);
-  const [loadingScript, setLoadingScript] = useState(Boolean(googleClientId));
+  const [loadingScript, setLoadingScript] = useState(!isDesktop && Boolean(googleClientId));
+  const [scriptRetryTick, setScriptRetryTick] = useState(0);
   const [authenticating, setAuthenticating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const onAuthenticatedRef = useRef(onAuthenticated);
   onAuthenticatedRef.current = onAuthenticated;
 
   useEffect(() => {
-    if (!googleClientId) {
+    if (isDesktop || !googleClientId) {
       setLoadingScript(false);
       return;
     }
@@ -137,7 +152,36 @@ export function LoginScreen({ googleClientId, onAuthenticated }: LoginScreenProp
     return () => {
       cancelled = true;
     };
-  }, [googleClientId]);
+  }, [googleClientId, isDesktop, scriptRetryTick]);
+
+  const handleDesktopGoogleLogin = async () => {
+    if (!effectiveDesktopClientId) return;
+    setAuthenticating(true);
+    setError(null);
+    try {
+      const { code, codeVerifier, redirectUri } = await startDesktopGoogleOAuth(
+        effectiveDesktopClientId
+      );
+      const res = await loginWithGoogleDesktopCode(code, codeVerifier, redirectUri);
+      if (!res.ok || !res.user) {
+        setError(res.error || 'Falha ao validar login Google.');
+        return;
+      }
+      onAuthenticatedRef.current(res.user);
+    } catch (err) {
+      setError(
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+          ? err.message
+          : 'Não foi possível concluir o login no navegador.'
+      );
+    } finally {
+      setAuthenticating(false);
+    }
+  };
+
+  const missingClientId = isDesktop ? !effectiveDesktopClientId : !googleClientId;
 
   return (
     <div className="flex h-full w-full items-center justify-center bg-[var(--kave-userbar)] p-6 select-none">
@@ -154,14 +198,29 @@ export function LoginScreen({ googleClientId, onAuthenticated }: LoginScreenProp
         </p>
 
         <div className="mt-6 flex flex-col items-center justify-center min-h-[44px]">
-          {!googleClientId ? (
+          {missingClientId ? (
             <div className="w-full rounded-lg bg-[var(--kave-surface)] px-4 py-3 text-left text-xs text-[var(--kave-muted)] space-y-1">
-              <div className="font-semibold text-white">GOOGLE_CLIENT_ID não configurado</div>
+              <div className="font-semibold text-white">Serviço de login indisponível</div>
               <p>
-                Defina <code className="font-mono text-[var(--kave-text)]">GOOGLE_CLIENT_ID</code> no{' '}
-                <code className="font-mono text-[var(--kave-text)]">server/.env</code> e reinicie o servidor.
+                Não foi possível obter a configuração de autenticação do servidor. Verifique sua
+                conexão ou se o servidor está online.
               </p>
             </div>
+          ) : isDesktop ? (
+            <>
+              <button
+                type="button"
+                disabled={authenticating}
+                onClick={handleDesktopGoogleLogin}
+                className="flex w-full max-w-[280px] items-center justify-center gap-2.5 rounded-lg bg-white px-4 py-2.5 text-sm font-semibold text-zinc-900 hover:bg-zinc-100 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <ExternalLink className="h-4 w-4 shrink-0" />
+                {authenticating ? 'Aguardando navegador...' : 'Continuar com Google'}
+              </button>
+              <p className="mt-2.5 text-[11px] text-[var(--kave-muted)]">
+                O login abrirá no navegador padrão do Windows (OAuth Desktop seguro).
+              </p>
+            </>
           ) : (
             <>
               <div
@@ -178,8 +237,18 @@ export function LoginScreen({ googleClientId, onAuthenticated }: LoginScreenProp
         </div>
 
         {error && (
-          <div className="mt-4 rounded-lg bg-[#ef4444]/15 px-3 py-2 text-xs font-medium text-[#ef4444]">
-            {error}
+          <div className="mt-4 rounded-lg bg-[#ef4444]/15 px-3 py-2 text-xs font-medium text-[#ef4444] space-y-2">
+            <div>{error}</div>
+            {!isDesktop && !authenticating && (
+              <button
+                type="button"
+                onClick={() => setScriptRetryTick((t) => t + 1)}
+                className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.08] px-2.5 py-1 text-[11px] text-white hover:bg-white/[0.15] cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Tentar novamente
+              </button>
+            )}
           </div>
         )}
       </div>

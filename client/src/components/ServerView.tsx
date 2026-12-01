@@ -1062,6 +1062,7 @@ export function ServerMembersSidebar({
 
 interface ServerSettingsModalProps {
   server: FixedServer;
+  currentUserId?: string;
   isOpen: boolean;
   onClose: () => void;
   onUpdateServer: (patch: {
@@ -1070,15 +1071,19 @@ interface ServerSettingsModalProps {
     regenerateInvite?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   onDeleteServer: () => Promise<{ ok: boolean; error?: string }>;
+  onLeaveServer?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 export function ServerSettingsModal({
   server,
+  currentUserId,
   isOpen,
   onClose,
   onUpdateServer,
   onDeleteServer,
+  onLeaveServer,
 }: ServerSettingsModalProps) {
+  const isOwner = !currentUserId || !server.ownerId || server.ownerId === currentUserId;
   const [editName, setEditName] = useState(server.name);
   const [editPassword, setEditPassword] = useState('');
   const [removePassword, setRemovePassword] = useState(false);
@@ -1139,6 +1144,19 @@ export function ServerSettingsModal({
     }
   };
 
+  const handleLeave = async () => {
+    if (!onLeaveServer) return;
+    setSavingSettings(true);
+    setSettingsError(null);
+    const res = await onLeaveServer();
+    setSavingSettings(false);
+    if (!res.ok) {
+      setSettingsError(res.error || 'Não foi possível sair do servidor.');
+      return;
+    }
+    onClose();
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
@@ -1161,7 +1179,49 @@ export function ServerSettingsModal({
           </button>
         </div>
 
-        <form onSubmit={handleSaveSettings} className="space-y-4">
+        {!isOwner ? (
+          <div className="space-y-4">
+            <div className="rounded-lg bg-[var(--kave-userbar)] p-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--kave-muted)]">Servidor</span>
+                <span className="font-semibold text-[var(--kave-text)]">{server.name}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--kave-muted)]">Código de Convite</span>
+                <span className="font-mono text-[var(--kave-primary)]">{server.inviteCode}</span>
+              </div>
+            </div>
+
+            {settingsError && (
+              <div className="rounded-lg bg-[#ef4444] px-3 py-2 text-xs font-medium text-white">
+                {settingsError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06]">
+              {onLeaveServer ? (
+                <button
+                  type="button"
+                  disabled={savingSettings}
+                  onClick={handleLeave}
+                  className="flex items-center gap-1.5 rounded-lg bg-[#ef4444]/15 px-3.5 py-2 text-xs font-semibold text-[#ef4444] hover:bg-[#ef4444] hover:text-white transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  {savingSettings ? 'Saindo...' : 'Sair do Servidor'}
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg bg-[var(--kave-userbar)] px-4 py-2 text-xs font-medium text-[var(--kave-muted)] hover:text-[var(--kave-text)] cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleSaveSettings} className="space-y-4">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-[var(--kave-muted)]">
               Nome do Servidor
@@ -1275,6 +1335,7 @@ export function ServerSettingsModal({
             </div>
           </div>
         </form>
+        )}
       </div>
     </div>
   );
