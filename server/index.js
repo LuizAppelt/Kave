@@ -38,21 +38,31 @@ if (fs.existsSync(envPath)) {
   }
 }
 
+const isProd = process.env.NODE_ENV === 'production';
+
 const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
 if (!GOOGLE_CLIENT_ID) {
+  if (isProd) {
+    console.error('[kave-auth] FATAL: GOOGLE_CLIENT_ID obrigatório em produção.');
+    process.exit(1);
+  }
   console.warn(
     '[kave-auth] AVISO: GOOGLE_CLIENT_ID não configurado no .env. O login com Google ficará indisponível até ser definido.'
   );
 }
 
 const RAW_JWT_SECRET = (process.env.JWT_SECRET || '').trim();
+if (isProd && RAW_JWT_SECRET.length < 32) {
+  console.error('[kave-auth] FATAL: JWT_SECRET obrigatório (mínimo 32 caracteres) em produção.');
+  process.exit(1);
+}
 if (!RAW_JWT_SECRET) {
   console.warn(
-    '[kave-auth] AVISO: JWT_SECRET não configurado no .env. Usando chave temporária de desenvolvimento.'
+    '[kave-auth] AVISO: JWT_SECRET não configurado no .env. Usando chave efêmera de desenvolvimento.'
   );
 }
 const SESSION_SECRET = new TextEncoder().encode(
-  RAW_JWT_SECRET || crypto.createHash('sha256').update(`kave-dev-${__dirname}`).digest('hex')
+  RAW_JWT_SECRET || crypto.randomBytes(32).toString('hex')
 );
 const SESSION_COOKIE_NAME = 'kave_session';
 const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
@@ -60,14 +70,97 @@ const GOOGLE_JWKS = createRemoteJWKSet(
   new URL('https://www.googleapis.com/oauth2/v3/certs')
 );
 
+const DEFAULT_DEV_ORIGINS = [
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:1420',
+  'http://127.0.0.1:1420',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
+];
+
+const ENV_ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const ALLOWED_ORIGINS_SET = new Set(
+  isProd
+    ? [
+        ...ENV_ALLOWED_ORIGINS,
+        'http://tauri.localhost',
+        'https://tauri.localhost',
+        'tauri://localhost',
+      ]
+    : [...DEFAULT_DEV_ORIGINS, ...ENV_ALLOWED_ORIGINS]
+);
+
+function isOriginAllowed(origin) {
+  // Requests without Origin header (health checks, curl, native clients)
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS_SET.has(origin)) return true;
+  return false;
+}
+
+const corsOriginValidator = (origin, callback) => {
+  if (isOriginAllowed(origin)) {
+    callback(null, true);
+  } else {
+    callback(new Error('Origin not allowed by CORS'));
+  }
+};
+
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+const MAX_IMAGE_DATA_URL_LEN = 4_500_000;
+
+function sanitizeImageDataUrl(value) {
+  if (typeof value !== 'string') return undefined;
+  if (value.length > MAX_IMAGE_DATA_URL_LEN) return undefined;
+  return SAFE_IMAGE_DATA_URL_RE.test(value) ? value : undefined;
+}
+
+function sanitizeAvatarUrl(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim().slice(0, 1024);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return '';
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function safeCb(cb, payload) {
+  if (typeof cb === 'function') {
+    try {
+      cb(payload);
+    } catch {
+      // ignore ack callback errors
+    }
+  }
+}
+
 const app = express();
+app.disable('x-powered-by');
+if (isProd) {
+  app.set('trust proxy', 1);
+}
 app.use(
   cors({
-    origin: true,
+    origin: corsOriginValidator,
     credentials: true,
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 // ============================================================================
 // Persistent Auth Users Store (server/data/users.json)
@@ -76,12 +169,25 @@ app.use(express.json());
 const usersById = new Map();
 const usersByGoogleSub = new Map();
 
+/**
+ * usersDirectory: Map<userId, { id, name, email, avatarUrl, sockets: Set<string>, lastSeen: number }>
+ * Declared before loadUsersFromDisk() to avoid Temporal Dead Zone (TDZ) crashes on boot.
+ */
+const usersDirectory = new Map();
+
+/**
+ * pendingFriendRequests: Map<targetUserId, Set<fromUserId>>
+ */
+const pendingFriendRequests = new Map();
+
 function loadUsersFromDisk() {
+  if (!fs.existsSync(USERS_FILE)) return;
   try {
-    if (!fs.existsSync(USERS_FILE)) return;
     const raw = fs.readFileSync(USERS_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return;
+    if (!Array.isArray(parsed)) {
+      throw new Error('users.json root is not an array');
+    }
     for (const u of parsed) {
       if (!u?.id || !u?.google_sub) continue;
       usersById.set(u.id, u);
@@ -89,16 +195,17 @@ function loadUsersFromDisk() {
       if (!usersDirectory.has(u.id)) {
         usersDirectory.set(u.id, {
           id: u.id,
-          name: (u.name || 'Usuário').slice(0, 24),
-          email: (u.email || '').toLowerCase(),
-          avatarUrl: u.avatar_url || '',
+          name: String(u.name || 'Usuário').slice(0, 24),
+          email: String(u.email || '').toLowerCase(),
+          avatarUrl: sanitizeAvatarUrl(u.avatar_url || ''),
           sockets: new Set(),
           lastSeen: u.updated_at || u.created_at || Date.now(),
         });
       }
     }
   } catch (err) {
-    console.error('[kave-auth] Failed to load users.json:', err.message);
+    console.error('[kave-auth] FATAL: Failed to load users.json:', err.message);
+    process.exit(1);
   }
 }
 
@@ -297,6 +404,7 @@ app.post('/auth/logout', (_req, res) => {
   res.clearCookie(SESSION_COOKIE_NAME, {
     httpOnly: true,
     sameSite: 'lax',
+    secure: isProd,
     path: '/',
   });
   return res.json({ ok: true });
@@ -331,9 +439,44 @@ const server = http.createServer(app);
 const io = new Server(server, {
   maxHttpBufferSize: 5e6,
   cors: {
-    origin: '*',
+    origin: corsOriginValidator,
     methods: ['GET', 'POST'],
+    credentials: true,
   },
+});
+
+// Authenticate every Socket.IO connection via JWT (handshake auth token or HttpOnly cookie)
+io.use(async (socket, next) => {
+  try {
+    const authToken =
+      typeof socket.handshake.auth?.token === 'string'
+        ? socket.handshake.auth.token.trim()
+        : '';
+    const cookies = parseCookies(socket.handshake.headers?.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+    const candidates = [authToken, cookieToken].filter(Boolean);
+
+    for (const token of candidates) {
+      try {
+        const { payload } = await jwtVerify(token, SESSION_SECRET, {
+          algorithms: ['HS256'],
+        });
+        const uid = typeof payload.sub === 'string' ? payload.sub : '';
+        const user = uid ? usersById.get(uid) : null;
+        if (user) {
+          socket.data.userId = user.id;
+          socket.data.user = user;
+          return next();
+        }
+      } catch {
+        // try next token candidate
+      }
+    }
+
+    return next(new Error('UNAUTHORIZED'));
+  } catch {
+    return next(new Error('UNAUTHORIZED'));
+  }
 });
 
 /**
@@ -345,11 +488,6 @@ const rooms = new Map();
  * socketRoomMap: Map<socketId, currentRoomId>
  */
 const socketRoomMap = new Map();
-
-/**
- * usersDirectory: Map<userId, { id, name, email, avatarUrl, sockets: Set<string>, lastSeen: number }>
- */
-const usersDirectory = new Map();
 
 /**
  * pendingQueues: Map<userId, Array<{ event: string, payload: any }>>
@@ -625,7 +763,23 @@ function deliverOrQueue(userId, event, payload) {
 }
 
 io.on('connection', (socket) => {
-  let registeredUserId = null;
+  const authUserId = socket.data.userId;
+  let registeredUserId = authUserId;
+
+  const safeOn = (event, handler) => {
+    socket.on(event, (...args) => {
+      try {
+        const result = handler(...args);
+        if (result && typeof result.catch === 'function') {
+          result.catch((err) => {
+            console.error(`[kave] Async socket handler error (${event}):`, err?.message || err);
+          });
+        }
+      } catch (err) {
+        console.error(`[kave] Socket handler error (${event}):`, err?.message || err);
+      }
+    });
+  };
 
   const handleLeave = () => {
     const currentRoomId = socketRoomMap.get(socket.id);
@@ -658,7 +812,9 @@ io.on('connection', (socket) => {
     }
   };
 
-  socket.on('join-room', ({ roomId, roomName, password, userName, userId, avatarUrl, muted = false, deafened = false } = {}) => {
+  safeOn('join-room', (rawPayload) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const { roomId, roomName, password, userName, avatarUrl, muted = false, deafened = false } = payload;
     const cleanRoomId = String(roomId || '')
       .trim()
       .toUpperCase()
@@ -670,15 +826,16 @@ io.on('connection', (socket) => {
     const linkedServer = linkedServerId ? fixedServers.get(linkedServerId) : null;
 
     if (linkedServer) {
-      const cleanUserId = String(userId || registeredUserId || '').trim();
-      const isMember = cleanUserId && linkedServer.memberUserIds.has(cleanUserId);
-      if (linkedServer.password && !isMember && String(password || '') !== linkedServer.password) {
-        socket.emit('room-auth-required', {
-          roomId: cleanRoomId,
-          roomName: linkedServer.name,
-          wrongPassword: Boolean(password),
-        });
-        return;
+      const isMember = linkedServer.memberUserIds.has(authUserId);
+      if (!isMember) {
+        if (!linkedServer.password || String(password || '') !== linkedServer.password) {
+          socket.emit('room-auth-required', {
+            roomId: cleanRoomId,
+            roomName: linkedServer.name,
+            wrongPassword: Boolean(password),
+          });
+          return;
+        }
       }
     } else if (rooms.has(cleanRoomId)) {
       const existingRoom = rooms.get(cleanRoomId);
@@ -711,16 +868,21 @@ io.on('connection', (socket) => {
     }
     const room = rooms.get(cleanRoomId);
 
-    const cleanUidForAvatar = String(userId || registeredUserId || '').trim();
     const resolvedAvatar =
-      String(avatarUrl || '').trim() ||
-      usersDirectory.get(cleanUidForAvatar)?.avatarUrl ||
-      usersById.get(cleanUidForAvatar)?.avatar_url ||
+      sanitizeAvatarUrl(avatarUrl) ||
+      sanitizeAvatarUrl(usersDirectory.get(authUserId)?.avatarUrl) ||
+      sanitizeAvatarUrl(usersById.get(authUserId)?.avatar_url) ||
       '';
+
+    const safeUserName =
+      typeof userName === 'string' && userName.trim()
+        ? userName.trim().slice(0, 24)
+        : (usersDirectory.get(authUserId)?.name || usersById.get(authUserId)?.name || 'Convidado').slice(0, 24);
 
     const participant = {
       id: socket.id,
-      name: (userName || 'Convidado').trim().slice(0, 24),
+      userId: authUserId,
+      name: safeUserName,
       avatarUrl: resolvedAvatar,
       muted: Boolean(muted),
       deafened: Boolean(deafened),
@@ -753,15 +915,21 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('room:update', ({ name, code, password } = {}, cb) => {
+  safeOn('room:update', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const { name, code, password } = payload;
     const oldRoomId = socketRoomMap.get(socket.id);
     const room = oldRoomId ? rooms.get(oldRoomId) : null;
     if (!room) {
-      cb?.({ ok: false, error: 'Sala não encontrada.' });
+      safeCb(cb, { ok: false, error: 'Sala não encontrada.' });
+      return;
+    }
+    if (voiceRoomToServerId.has(oldRoomId)) {
+      safeCb(cb, { ok: false, error: 'Use as configurações do servidor para editar o canal de voz.' });
       return;
     }
     if (room.hostId !== socket.id) {
-      cb?.({ ok: false, error: 'Apenas o host pode editar a sala.' });
+      safeCb(cb, { ok: false, error: 'Apenas o host pode editar a sala.' });
       return;
     }
 
@@ -772,12 +940,16 @@ io.on('connection', (socket) => {
         .replace(/[^A-Z0-9_-]/g, '')
         .slice(0, 16);
       if (newCode.length < 2) {
-        cb?.({ ok: false, error: 'Código precisa ter pelo menos 2 caracteres.' });
+        safeCb(cb, { ok: false, error: 'Código precisa ter pelo menos 2 caracteres.' });
+        return;
+      }
+      if (newCode.startsWith('SRV_') || voiceRoomToServerId.has(newCode)) {
+        safeCb(cb, { ok: false, error: 'Código reservado para servidores.' });
         return;
       }
       if (newCode !== oldRoomId) {
         if (rooms.has(newCode)) {
-          cb?.({ ok: false, error: 'Esse código já está em uso.' });
+          safeCb(cb, { ok: false, error: 'Esse código já está em uso.' });
           return;
         }
         rooms.delete(oldRoomId);
@@ -810,7 +982,7 @@ io.on('connection', (socket) => {
       hostId: room.hostId,
     });
 
-    cb?.({
+    safeCb(cb, {
       ok: true,
       roomId: room.id,
       roomName: room.name,
@@ -818,18 +990,19 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('update-status', (patch) => {
+  safeOn('update-status', (patch) => {
+    if (!isPlainObject(patch)) return;
     const currentRoomId = socketRoomMap.get(socket.id);
     if (!currentRoomId || !rooms.has(currentRoomId)) return;
     const room = rooms.get(currentRoomId);
     const user = room.participants.get(socket.id);
     if (!user) return;
 
-    const allowed = ['muted', 'deafened', 'speaking', 'sharing'];
-    for (const key of allowed) {
-      if (patch && key in patch) {
-        user[key] = patch[key];
-      }
+    if ('muted' in patch && typeof patch.muted === 'boolean') user.muted = patch.muted;
+    if ('deafened' in patch && typeof patch.deafened === 'boolean') user.deafened = patch.deafened;
+    if ('speaking' in patch && typeof patch.speaking === 'boolean') user.speaking = patch.speaking;
+    if ('sharing' in patch && (patch.sharing === null || patch.sharing === 'screen' || patch.sharing === 'video')) {
+      user.sharing = patch.sharing;
     }
 
     socket.to(currentRoomId).emit('user-status-updated', {
@@ -843,10 +1016,11 @@ io.on('connection', (socket) => {
   });
 
   // Basic room chat
-  socket.on('chat-message', ({ text }) => {
+  safeOn('chat-message', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
     const currentRoomId = socketRoomMap.get(socket.id);
     if (!currentRoomId || !rooms.has(currentRoomId)) return;
-    const cleanText = String(text || '').trim().slice(0, 500);
+    const cleanText = String(rawPayload.text || '').trim().slice(0, 500);
     if (!cleanText) return;
 
     const room = rooms.get(currentRoomId);
@@ -854,7 +1028,7 @@ io.on('connection', (socket) => {
     if (!sender) return;
 
     const msg = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: crypto.randomUUID(),
       senderId: socket.id,
       senderName: sender.name,
       text: cleanText,
@@ -869,60 +1043,72 @@ io.on('connection', (socket) => {
     io.to(currentRoomId).emit('chat-message', msg);
   });
 
-  // WebRTC signaling
-  socket.on('webrtc-offer', ({ to, offer }) => {
-    if (!to || !offer) return;
-    io.to(to).emit('webrtc-offer', { from: socket.id, offer });
+  // WebRTC signaling — strictly restricted to validated peers inside the same room
+  const getSameRoomTargetSocket = (to) => {
+    if (typeof to !== 'string' || !to || to === socket.id) return null;
+    const currentRoomId = socketRoomMap.get(socket.id);
+    if (!currentRoomId) return null;
+    const room = rooms.get(currentRoomId);
+    if (!room || !room.participants.has(socket.id) || !room.participants.has(to)) return null;
+    if (socketRoomMap.get(to) !== currentRoomId) return null;
+    return io.sockets.sockets.get(to) || null;
+  };
+
+  safeOn('webrtc-offer', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
+    const { to, offer } = rawPayload;
+    if (!offer || !isPlainObject(offer)) return;
+    const targetSocket = getSameRoomTargetSocket(to);
+    if (!targetSocket) return;
+    targetSocket.emit('webrtc-offer', { from: socket.id, offer });
   });
 
-  socket.on('webrtc-answer', ({ to, answer }) => {
-    if (!to || !answer) return;
-    io.to(to).emit('webrtc-answer', { from: socket.id, answer });
+  safeOn('webrtc-answer', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
+    const { to, answer } = rawPayload;
+    if (!answer || !isPlainObject(answer)) return;
+    const targetSocket = getSameRoomTargetSocket(to);
+    if (!targetSocket) return;
+    targetSocket.emit('webrtc-answer', { from: socket.id, answer });
   });
 
-  socket.on('webrtc-ice-candidate', ({ to, candidate }) => {
-    if (!to || !candidate) return;
-    io.to(to).emit('webrtc-ice-candidate', { from: socket.id, candidate });
+  safeOn('webrtc-ice-candidate', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
+    const { to, candidate } = rawPayload;
+    if (!candidate || !isPlainObject(candidate)) return;
+    const targetSocket = getSameRoomTargetSocket(to);
+    if (!targetSocket) return;
+    targetSocket.emit('webrtc-ice-candidate', { from: socket.id, candidate });
   });
 
-  socket.on('webrtc-request-renegotiate', ({ to }) => {
-    if (!to) return;
-    io.to(to).emit('webrtc-request-renegotiate', { from: socket.id });
+  safeOn('webrtc-request-renegotiate', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
+    const { to } = rawPayload;
+    const targetSocket = getSameRoomTargetSocket(to);
+    if (!targetSocket) return;
+    targetSocket.emit('webrtc-request-renegotiate', { from: socket.id });
   });
 
   // Latency ping
-  socket.on('ping-check', (ts, cb) => {
-    if (typeof cb === 'function') cb(ts);
+  safeOn('ping-check', (ts, cb) => {
+    safeCb(cb, ts);
   });
 
   // =========================================================================
-  // Social & Chat Engine (zero-database, in-memory)
+  // Social & Chat Engine (JWT-authenticated identity)
   // =========================================================================
 
-  socket.on('social:register', ({ id, name, email, avatarUrl } = {}) => {
-    const cleanId = String(id || '').trim().slice(0, 64);
-    if (!cleanId) return;
-
-    const cleanName = String(name || '').trim().slice(0, 24) || 'Convidado';
-    const cleanEmail = String(email || '').trim().toLowerCase().slice(0, 120);
-    const cleanAvatar = String(avatarUrl || '').trim().slice(0, 300);
-
-    // Leave old user room if switching accounts on the same socket
-    if (registeredUserId && registeredUserId !== cleanId) {
-      const prevUser = usersDirectory.get(registeredUserId);
-      socket.leave(`user:${registeredUserId}`);
-      if (prevUser) {
-        prevUser.sockets.delete(socket.id);
-        if (prevUser.sockets.size === 0) {
-          prevUser.lastSeen = Date.now();
-          io.emit('social:presence', {
-            userId: registeredUserId,
-            online: false,
-            lastSeen: prevUser.lastSeen,
-          });
-        }
-      }
-    }
+  safeOn('social:register', (rawPayload) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const authUser = usersById.get(authUserId);
+    const cleanId = authUserId;
+    const cleanName =
+      (typeof payload.name === 'string' ? payload.name.trim() : '').slice(0, 24) ||
+      authUser?.name ||
+      'Convidado';
+    const cleanEmail = (authUser?.email || '').toLowerCase().slice(0, 120);
+    const cleanAvatar =
+      sanitizeAvatarUrl(payload.avatarUrl) || sanitizeAvatarUrl(authUser?.avatar_url || '');
 
     let user = usersDirectory.get(cleanId);
     if (user) {
@@ -960,36 +1146,38 @@ io.on('connection', (socket) => {
     broadcastPresenceForUserServers(cleanId, cleanName);
   });
 
-  socket.on('social:presence-check', ({ userIds } = {}, cb) => {
+  safeOn('social:presence-check', (rawPayload, cb) => {
     if (typeof cb !== 'function') return;
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const userIds = Array.isArray(payload.userIds) ? payload.userIds.slice(0, 200) : [];
     const result = {};
-    if (Array.isArray(userIds)) {
-      for (const uid of userIds) {
-        const u = usersDirectory.get(uid);
-        result[uid] = Boolean(u && u.sockets.size > 0);
-      }
+    for (const uid of userIds) {
+      if (typeof uid !== 'string') continue;
+      const u = usersDirectory.get(uid);
+      result[uid] = Boolean(u && u.sockets.size > 0);
     }
-    cb(result);
+    safeCb(cb, result);
   });
 
-  socket.on('social:search', ({ query } = {}, cb) => {
+  safeOn('social:search', (rawPayload, cb) => {
     if (typeof cb !== 'function') return;
-    const q = String(query || '').trim();
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const q = String(payload.query || '').trim();
     const matches = [];
 
-    if (q.includes('@')) {
+    if (q.includes('@') && q.length >= 4) {
       const targetEmail = q.toLowerCase();
       for (const u of usersDirectory.values()) {
-        if (u.id === registeredUserId) continue;
+        if (u.id === authUserId) continue;
         if (u.email && u.email.toLowerCase().includes(targetEmail)) {
           matches.push(u);
           if (matches.length >= 15) break;
         }
       }
-    } else if (q.length >= 2) {
+    } else if (!q.includes('@') && q.length >= 2) {
       const targetName = q.toLowerCase();
       for (const u of usersDirectory.values()) {
-        if (u.id === registeredUserId) continue;
+        if (u.id === authUserId) continue;
         if (u.name.toLowerCase().includes(targetName)) {
           matches.push(u);
           if (matches.length >= 15) break;
@@ -997,33 +1185,51 @@ io.on('connection', (socket) => {
       }
     }
 
-    cb({ results: matches.map(toPublicUser) });
+    safeCb(cb, { results: matches.map(toPublicUser) });
   });
 
-  socket.on('friend:request', ({ toUserId } = {}, cb) => {
-    const sender = registeredUserId ? usersDirectory.get(registeredUserId) : null;
-    if (!sender || !toUserId || toUserId === registeredUserId || !usersDirectory.has(toUserId)) {
-      cb?.({ ok: false, error: 'Usuário inválido ou não encontrado.' });
+  safeOn('friend:request', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const toUserId = typeof payload.toUserId === 'string' ? payload.toUserId.trim() : '';
+    const sender = usersDirectory.get(authUserId);
+    if (!sender || !toUserId || toUserId === authUserId || !usersDirectory.has(toUserId)) {
+      safeCb(cb, { ok: false, error: 'Usuário inválido ou não encontrado.' });
       return;
     }
 
+    let reqSet = pendingFriendRequests.get(toUserId);
+    if (!reqSet) {
+      reqSet = new Set();
+      pendingFriendRequests.set(toUserId, reqSet);
+    }
+    reqSet.add(authUserId);
+
     deliverOrQueue(toUserId, 'friend:request-received', {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: crypto.randomUUID(),
       from: toPublicUser(sender),
       timestamp: Date.now(),
     });
 
-    cb?.({ ok: true });
+    safeCb(cb, { ok: true });
   });
 
-  socket.on('friend:respond', ({ toUserId, fromUserId, accepted, accept } = {}, cb) => {
-    const targetId = toUserId || fromUserId;
-    const isAccepted = accepted !== undefined ? Boolean(accepted) : Boolean(accept);
-    const responder = registeredUserId ? usersDirectory.get(registeredUserId) : null;
-    if (!responder || !targetId || targetId === registeredUserId) {
-      cb?.({ ok: false, error: 'Solicitação inválida.' });
+  safeOn('friend:respond', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const targetId = String(payload.toUserId || payload.fromUserId || '').trim();
+    const isAccepted =
+      payload.accepted !== undefined ? Boolean(payload.accepted) : Boolean(payload.accept);
+    const responder = usersDirectory.get(authUserId);
+    if (!responder || !targetId || targetId === authUserId) {
+      safeCb(cb, { ok: false, error: 'Solicitação inválida.' });
       return;
     }
+
+    const reqSet = pendingFriendRequests.get(authUserId);
+    if (!reqSet || !reqSet.has(targetId)) {
+      safeCb(cb, { ok: false, error: 'Solicitação de amizade não encontrada.' });
+      return;
+    }
+    reqSet.delete(targetId);
 
     if (isAccepted) {
       deliverOrQueue(targetId, 'friend:accepted', {
@@ -1032,90 +1238,104 @@ io.on('connection', (socket) => {
       });
     }
 
-    cb?.({ ok: true });
+    safeCb(cb, { ok: true });
   });
 
-  socket.on('group:create', ({ id, name, members } = {}, cb) => {
-    if (!registeredUserId || !id) {
-      cb?.({ ok: false, error: 'Dados do grupo inválidos.' });
+  safeOn('group:create', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const id = typeof payload.id === 'string' ? payload.id.trim().slice(0, 64) : '';
+    if (!id) {
+      safeCb(cb, { ok: false, error: 'Dados do grupo inválidos.' });
       return;
     }
 
-    const cleanName = String(name || '').trim().slice(0, 40) || 'Grupo';
-    const memberList = Array.isArray(members) ? members : [];
+    const cleanName = String(payload.name || '').trim().slice(0, 40) || 'Grupo';
+    const rawMembers = Array.isArray(payload.members)
+      ? payload.members.slice(0, 50)
+      : Array.isArray(payload.memberIds)
+        ? payload.memberIds.slice(0, 50).map((mid) => {
+            const u = usersDirectory.get(String(mid));
+            return u ? toPublicUser(u) : null;
+          }).filter(Boolean)
+        : [];
 
-    for (const m of memberList) {
-      if (m && m.id && m.id !== registeredUserId) {
+    for (const m of rawMembers) {
+      if (m && typeof m.id === 'string' && m.id !== authUserId && usersDirectory.has(m.id)) {
         deliverOrQueue(m.id, 'group:created', {
           id,
           name: cleanName,
-          members: memberList,
-          createdBy: registeredUserId,
+          members: rawMembers,
+          createdBy: authUserId,
           timestamp: Date.now(),
         });
       }
     }
 
-    cb?.({ ok: true });
+    safeCb(cb, { ok: true });
   });
 
-  socket.on(
-    'dm:send',
-    ({ conversationId, type, recipientIds, text, imageUrl, conversationName, members } = {}, cb) => {
-      const sender = registeredUserId ? usersDirectory.get(registeredUserId) : null;
-      const cleanText = String(text || '').trim().slice(0, 1000);
-      const cleanImageUrl =
-        typeof imageUrl === 'string' && imageUrl.startsWith('data:image/') && imageUrl.length <= 4_500_000
-          ? imageUrl
-          : undefined;
-      if (!sender || (!cleanText && !cleanImageUrl)) {
-        cb?.({ ok: false, error: 'Mensagem inválida.' });
-        return;
-      }
-
-      const message = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        conversationId,
-        senderId: registeredUserId,
-        senderName: sender.name,
-        text: cleanText,
-        ...(cleanImageUrl ? { imageUrl: cleanImageUrl } : {}),
-        timestamp: Date.now(),
-      };
-
-      const recipients = Array.isArray(recipientIds) ? recipientIds : [];
-      const conversationType = type === 'group' ? 'group' : 'dm';
-      const payload = {
-        message,
-        conversationType,
-        conversationName: conversationName || '',
-        sender: toPublicUser(sender),
-        members: Array.isArray(members) ? members : [],
-      };
-
-      for (const rid of recipients) {
-        if (rid && rid !== registeredUserId) {
-          deliverOrQueue(rid, 'dm:message', payload);
-        }
-      }
-
-      cb?.({ ok: true, message });
+  safeOn('dm:send', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const { conversationId, type, recipientIds, text, imageUrl, conversationName, members } = payload;
+    const sender = usersDirectory.get(authUserId);
+    const cleanText = String(text || '').trim().slice(0, 1000);
+    const cleanImageUrl = sanitizeImageDataUrl(imageUrl);
+    if (!sender || typeof conversationId !== 'string' || !conversationId.trim() || (!cleanText && !cleanImageUrl)) {
+      safeCb(cb, { ok: false, error: 'Mensagem inválida.' });
+      return;
     }
-  );
+
+    const message = {
+      id: crypto.randomUUID(),
+      conversationId: conversationId.trim().slice(0, 128),
+      senderId: authUserId,
+      senderName: sender.name,
+      text: cleanText,
+      ...(cleanImageUrl ? { imageUrl: cleanImageUrl } : {}),
+      timestamp: Date.now(),
+    };
+
+    const recipients = Array.isArray(recipientIds) ? recipientIds.slice(0, 50) : [];
+    const conversationType = type === 'group' ? 'group' : 'dm';
+    const outPayload = {
+      message,
+      conversationType,
+      conversationName: String(conversationName || '').slice(0, 64),
+      sender: toPublicUser(sender),
+      members: Array.isArray(members) ? members.slice(0, 50) : [],
+    };
+
+    for (const rid of recipients) {
+      if (typeof rid === 'string' && rid && rid !== authUserId && usersDirectory.has(rid)) {
+        deliverOrQueue(rid, 'dm:message', outPayload);
+      }
+    }
+
+    safeCb(cb, { ok: true, message });
+  });
 
   // =========================================================================
   // Fixed Servers (1 Voice Channel + 1 Text Channel, messages wiped on empty voice)
   // =========================================================================
 
-  socket.on('server:create', ({ name, password, ownerId, ownerName } = {}, cb) => {
-    const cleanName = String(name || '').trim().slice(0, 32);
+  safeOn('server:create', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const cleanName = String(payload.name || '').trim().slice(0, 32);
     if (!cleanName) {
-      cb?.({ ok: false, error: 'Informe um nome para o servidor.' });
+      safeCb(cb, { ok: false, error: 'Informe um nome para o servidor.' });
       return;
     }
 
-    const uid = String(ownerId || registeredUserId || '').trim();
-    const id = `srv_${crypto.randomBytes(4).toString('hex')}`;
+    const uid = authUserId;
+    const ownerName =
+      typeof payload.ownerName === 'string' && payload.ownerName.trim()
+        ? payload.ownerName.trim().slice(0, 24)
+        : usersDirectory.get(uid)?.name || usersById.get(uid)?.name || 'Usuário';
+
+    let id = `srv_${crypto.randomBytes(6).toString('hex')}`;
+    while (fixedServers.has(id)) {
+      id = `srv_${crypto.randomBytes(6).toString('hex')}`;
+    }
     const inviteCode = generateUniqueInviteCode();
     const voiceRoomId = `SRV_${id.toUpperCase()}`;
 
@@ -1123,20 +1343,18 @@ io.on('connection', (socket) => {
       id,
       inviteCode,
       name: cleanName,
-      password: String(password || '').trim().slice(0, 32),
+      password: String(payload.password || '').trim().slice(0, 32),
       ownerId: uid,
       voiceRoomId,
       voiceChannelName: 'Voz Geral',
       textChannelName: 'chat-geral',
       createdAt: Date.now(),
-      memberUserIds: new Set(uid ? [uid] : []),
+      memberUserIds: new Set([uid]),
       members: new Map(),
       voiceParticipants: new Map(),
       messages: [],
     };
-    if (uid) {
-      upsertServerMember(srv, uid, ownerName);
-    }
+    upsertServerMember(srv, uid, ownerName);
 
     fixedServers.set(srv.id, srv);
     inviteIndex.set(srv.inviteCode, srv.id);
@@ -1144,7 +1362,7 @@ io.on('connection', (socket) => {
     saveServersToDisk();
 
     socket.join(`server:${srv.id}`);
-    cb?.({
+    safeCb(cb, {
       ok: true,
       server: toPublicServer(srv),
       messages: srv.messages,
@@ -1153,33 +1371,34 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('server:join-by-invite', ({ inviteCode, password, userId, userName } = {}, cb) => {
-    const cleanCode = String(inviteCode || '')
+  safeOn('server:join-by-invite', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const cleanCode = String(payload.inviteCode || '')
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '');
     if (!cleanCode) {
-      cb?.({ ok: false, error: 'Código de convite inválido.' });
+      safeCb(cb, { ok: false, error: 'Código de convite inválido.' });
       return;
     }
 
     const serverId = inviteIndex.get(cleanCode);
     const srv = serverId ? fixedServers.get(serverId) : null;
     if (!srv) {
-      cb?.({ ok: false, error: 'Servidor não encontrado para este convite.' });
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado para este convite.' });
       return;
     }
 
-    const uid = String(userId || registeredUserId || '').trim();
-    const alreadyMember = uid && srv.memberUserIds.has(uid);
+    const uid = authUserId;
+    const alreadyMember = srv.memberUserIds.has(uid);
 
-    if (srv.password && !alreadyMember && String(password || '') !== srv.password) {
-      cb?.({
+    if (srv.password && !alreadyMember && String(payload.password || '') !== srv.password) {
+      safeCb(cb, {
         ok: false,
         authRequired: true,
-        wrongPassword: Boolean(password),
+        wrongPassword: Boolean(payload.password),
         serverPreview: {
-          id: srv.id,
+          id: '',
           name: srv.name,
           inviteCode: srv.inviteCode,
         },
@@ -1187,13 +1406,18 @@ io.on('connection', (socket) => {
       return;
     }
 
-    if (uid && upsertServerMember(srv, uid, userName)) {
+    const userName =
+      typeof payload.userName === 'string' && payload.userName.trim()
+        ? payload.userName.trim().slice(0, 24)
+        : usersDirectory.get(uid)?.name || usersById.get(uid)?.name || 'Usuário';
+
+    if (upsertServerMember(srv, uid, userName)) {
       saveServersToDisk();
       broadcastServerMembers(srv);
     }
 
     socket.join(`server:${srv.id}`);
-    cb?.({
+    safeCb(cb, {
       ok: true,
       server: toPublicServer(srv),
       messages: srv.messages,
@@ -1202,16 +1426,16 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('server:subscribe', ({ serverId, userId } = {}, cb) => {
-    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+  safeOn('server:subscribe', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
     if (!srv) {
-      cb?.({ ok: false, error: 'Servidor não encontrado.' });
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
       return;
     }
 
-    const uid = String(userId || registeredUserId || '').trim();
-    if (!uid || !srv.memberUserIds.has(uid)) {
-      cb?.({
+    if (!srv.memberUserIds.has(authUserId)) {
+      safeCb(cb, {
         ok: false,
         inviteRequired: true,
         error: 'Acesso permitido apenas via link de convite.',
@@ -1220,7 +1444,7 @@ io.on('connection', (socket) => {
     }
 
     socket.join(`server:${srv.id}`);
-    cb?.({
+    safeCb(cb, {
       ok: true,
       server: toPublicServer(srv),
       messages: srv.messages,
@@ -1229,79 +1453,89 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('server:sync-list', ({ userId } = {}, cb) => {
-    const uid = String(userId || registeredUserId || '').trim();
+  safeOn('server:sync-list', (_rawPayload, cb) => {
     const list = [];
-    if (uid) {
-      for (const srv of fixedServers.values()) {
-        if (!srv.memberUserIds.has(uid)) continue;
-        socket.join(`server:${srv.id}`);
-        list.push(toPublicServer(srv));
-      }
+    for (const srv of fixedServers.values()) {
+      if (!srv.memberUserIds.has(authUserId)) continue;
+      socket.join(`server:${srv.id}`);
+      list.push(toPublicServer(srv));
     }
-    cb?.({ ok: true, servers: list });
+    safeCb(cb, { ok: true, servers: list });
   });
 
-  socket.on('server:typing', ({ serverId, userId, userName, avatarUrl, isTyping } = {}) => {
+  safeOn('server:typing', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
+    const { serverId, userName, avatarUrl, isTyping } = rawPayload;
     const srv = serverId ? fixedServers.get(String(serverId)) : null;
-    const uid = String(userId || registeredUserId || '').trim();
-    if (!srv || !uid || !srv.memberUserIds.has(uid)) return;
+    if (!srv || !srv.memberUserIds.has(authUserId)) return;
     socket.to(`server:${srv.id}`).emit('server:typing', {
       serverId: srv.id,
-      userId: uid,
-      userName: String(userName || usersDirectory.get(uid)?.name || 'Usuário').slice(0, 24),
-      avatarUrl: String(avatarUrl || usersDirectory.get(uid)?.avatarUrl || usersById.get(uid)?.avatar_url || ''),
+      userId: authUserId,
+      userName: String(userName || usersDirectory.get(authUserId)?.name || 'Usuário').slice(0, 24),
+      avatarUrl:
+        sanitizeAvatarUrl(avatarUrl) ||
+        sanitizeAvatarUrl(usersDirectory.get(authUserId)?.avatarUrl) ||
+        sanitizeAvatarUrl(usersById.get(authUserId)?.avatar_url),
       isTyping: Boolean(isTyping),
     });
   });
 
-  socket.on('dm:typing', ({ conversationId, toUserIds, senderId, senderName, avatarUrl, isTyping } = {}) => {
-    const uid = String(senderId || registeredUserId || '').trim();
-    if (!conversationId || !uid || !Array.isArray(toUserIds)) return;
-    const payload = {
-      conversationId,
-      userId: uid,
-      userName: String(senderName || usersDirectory.get(uid)?.name || 'Usuário').slice(0, 24),
-      avatarUrl: String(avatarUrl || usersDirectory.get(uid)?.avatarUrl || usersById.get(uid)?.avatar_url || ''),
+  safeOn('dm:typing', (rawPayload) => {
+    if (!isPlainObject(rawPayload)) return;
+    const { conversationId, toUserIds, senderName, avatarUrl, isTyping } = rawPayload;
+    if (typeof conversationId !== 'string' || !conversationId || !Array.isArray(toUserIds)) return;
+    const outPayload = {
+      conversationId: conversationId.slice(0, 128),
+      userId: authUserId,
+      userName: String(senderName || usersDirectory.get(authUserId)?.name || 'Usuário').slice(0, 24),
+      avatarUrl:
+        sanitizeAvatarUrl(avatarUrl) ||
+        sanitizeAvatarUrl(usersDirectory.get(authUserId)?.avatarUrl) ||
+        sanitizeAvatarUrl(usersById.get(authUserId)?.avatar_url),
       isTyping: Boolean(isTyping),
     };
-    for (const targetId of toUserIds) {
-      if (!targetId || targetId === uid) continue;
-      const targetUser = usersDirectory.get(String(targetId));
+    for (const targetId of toUserIds.slice(0, 50)) {
+      if (typeof targetId !== 'string' || !targetId || targetId === authUserId) continue;
+      const targetUser = usersDirectory.get(targetId);
       if (targetUser && targetUser.sockets.size > 0) {
         for (const sid of targetUser.sockets) {
-          io.to(sid).emit('dm:typing', payload);
+          io.sockets.sockets.get(sid)?.emit('dm:typing', outPayload);
         }
       }
     }
   });
 
-  socket.on('server:chat-send', ({ serverId, text, imageUrl, senderId, senderName, senderAvatarUrl } = {}, cb) => {
+  safeOn('server:chat-send', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const { serverId, text, imageUrl, senderName, senderAvatarUrl } = payload;
     const srv = serverId ? fixedServers.get(String(serverId)) : null;
-    const cleanText = String(text || '').trim().slice(0, 1000);
-    const cleanImageUrl =
-      typeof imageUrl === 'string' && imageUrl.startsWith('data:image/') && imageUrl.length <= 4_500_000
-        ? imageUrl
-        : undefined;
-    if (!srv || (!cleanText && !cleanImageUrl)) {
-      cb?.({ ok: false, error: 'Mensagem ou servidor inválido.' });
+    if (!srv || !srv.memberUserIds.has(authUserId)) {
+      safeCb(cb, { ok: false, error: 'Acesso negado ou servidor inválido.' });
       return;
     }
 
-    const uid = String(senderId || registeredUserId || socket.id).trim();
-    const authorRecord = uid ? usersDirectory.get(uid) : null;
-    const authRecord = uid ? usersById.get(uid) : null;
+    const cleanText = String(text || '').trim().slice(0, 1000);
+    const cleanImageUrl = sanitizeImageDataUrl(imageUrl);
+    if (!cleanText && !cleanImageUrl) {
+      safeCb(cb, { ok: false, error: 'Mensagem ou imagem inválida.' });
+      return;
+    }
+
+    const authorRecord = usersDirectory.get(authUserId);
+    const authRecord = usersById.get(authUserId);
     const cleanSenderName =
-      String(senderName || authorRecord?.name || authRecord?.name || 'Convidado').trim().slice(0, 24) || 'Convidado';
+      String(senderName || authorRecord?.name || authRecord?.name || 'Convidado')
+        .trim()
+        .slice(0, 24) || 'Convidado';
     const resolvedAvatar =
-      String(senderAvatarUrl || '').trim() ||
-      authorRecord?.avatarUrl ||
-      authRecord?.avatar_url ||
+      sanitizeAvatarUrl(senderAvatarUrl) ||
+      sanitizeAvatarUrl(authorRecord?.avatarUrl) ||
+      sanitizeAvatarUrl(authRecord?.avatar_url) ||
       '';
 
     const msg = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      senderId: uid,
+      id: crypto.randomUUID(),
+      senderId: authUserId,
       senderName: cleanSenderName,
       avatarUrl: resolvedAvatar || undefined,
       ...(cleanImageUrl ? { imageUrl: cleanImageUrl } : {}),
@@ -1319,18 +1553,19 @@ io.on('connection', (socket) => {
       message: msg,
     });
 
-    cb?.({ ok: true, message: msg });
+    safeCb(cb, { ok: true, message: msg });
   });
 
-  socket.on('server:update', ({ serverId, userId, name, password, regenerateInvite } = {}, cb) => {
+  safeOn('server:update', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const { serverId, name, password, regenerateInvite } = payload;
     const srv = serverId ? fixedServers.get(String(serverId)) : null;
     if (!srv) {
-      cb?.({ ok: false, error: 'Servidor não encontrado.' });
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
       return;
     }
-    const uid = String(userId || registeredUserId || '').trim();
-    if (srv.ownerId && uid !== srv.ownerId) {
-      cb?.({ ok: false, error: 'Apenas o criador do servidor pode editá-lo.' });
+    if (!srv.ownerId || authUserId !== srv.ownerId) {
+      safeCb(cb, { ok: false, error: 'Apenas o criador do servidor pode editá-lo.' });
       return;
     }
 
@@ -1350,18 +1585,18 @@ io.on('connection', (socket) => {
     saveServersToDisk();
     const publicSrv = toPublicServer(srv);
     io.to(`server:${srv.id}`).emit('server:updated', { server: publicSrv });
-    cb?.({ ok: true, server: publicSrv });
+    safeCb(cb, { ok: true, server: publicSrv });
   });
 
-  socket.on('server:delete', ({ serverId, userId } = {}, cb) => {
-    const srv = serverId ? fixedServers.get(String(serverId)) : null;
+  safeOn('server:delete', (rawPayload, cb) => {
+    const payload = isPlainObject(rawPayload) ? rawPayload : {};
+    const srv = payload.serverId ? fixedServers.get(String(payload.serverId)) : null;
     if (!srv) {
-      cb?.({ ok: false, error: 'Servidor não encontrado.' });
+      safeCb(cb, { ok: false, error: 'Servidor não encontrado.' });
       return;
     }
-    const uid = String(userId || registeredUserId || '').trim();
-    if (srv.ownerId && uid !== srv.ownerId) {
-      cb?.({ ok: false, error: 'Apenas o criador pode excluir o servidor.' });
+    if (!srv.ownerId || authUserId !== srv.ownerId) {
+      safeCb(cb, { ok: false, error: 'Apenas o criador pode excluir o servidor.' });
       return;
     }
 
@@ -1371,10 +1606,11 @@ io.on('connection', (socket) => {
     saveServersToDisk();
 
     io.to(`server:${srv.id}`).emit('server:deleted', { serverId: srv.id });
-    cb?.({ ok: true });
+    io.socketsLeave(`server:${srv.id}`);
+    safeCb(cb, { ok: true });
   });
 
-  socket.on('leave-room', handleLeave);
+  safeOn('leave-room', handleLeave);
   socket.on('disconnect', () => {
     handleLeave();
     if (registeredUserId) {

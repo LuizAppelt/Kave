@@ -42,6 +42,7 @@ import { getAvatarStyle, sfx } from '../lib/sfx';
 import { UserAvatar } from './UserAvatar';
 import { ScreenShareModal, type ScreenShareConfig } from './ScreenShareModal';
 import { bindTauriCallControls, isTauriEnv } from '../lib/tauri';
+import { getStoredSessionToken } from '../lib/auth';
 import {
   collectWebRTCStats,
   type ConnectionStats,
@@ -281,10 +282,34 @@ export function RoomView({
   const [editSaving, setEditSaving] = useState(false);
 
   const [participants, setParticipants] = useState<Participant[]>([]);
+  const participantIdsRef = useRef<Set<string>>(new Set());
   const [muted, setMuted] = useState<boolean>(() => Boolean(initialMuted || initialDeafened));
   const [deafened, setDeafened] = useState<boolean>(() => Boolean(initialDeafened));
-  const initialMutedRef = useRef<boolean>(Boolean(initialMuted || initialDeafened));
-  const initialDeafenedRef = useRef<boolean>(Boolean(initialDeafened));
+  const mutedRef = useRef<boolean>(Boolean(initialMuted || initialDeafened));
+  const deafenedRef = useRef<boolean>(Boolean(initialDeafened));
+  const userNameRef = useRef<string>(userName);
+  const selectedMicIdRef = useRef<string | undefined>(selectedMicId);
+  const inputProfileRef = useRef<InputProfile>(inputProfile);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  useEffect(() => {
+    deafenedRef.current = deafened;
+  }, [deafened]);
+
+  useEffect(() => {
+    userNameRef.current = userName;
+  }, [userName]);
+
+  useEffect(() => {
+    selectedMicIdRef.current = selectedMicId;
+  }, [selectedMicId]);
+
+  useEffect(() => {
+    inputProfileRef.current = inputProfile;
+  }, [inputProfile]);
   const [selfSpeaking, setSelfSpeaking] = useState(false);
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
@@ -573,7 +598,10 @@ export function RoomView({
 
     const init = async () => {
       try {
-        const session = await createMicSession(inputProfile, selectedMicId || undefined);
+        const session = await createMicSession(
+          inputProfileRef.current,
+          selectedMicIdRef.current || undefined
+        );
         if (!active) {
           session.cleanup();
           return;
@@ -581,7 +609,7 @@ export function RoomView({
         micSessionRef.current = session;
         const initTrack = session.outputStream.getAudioTracks()[0];
         if (initTrack) {
-          initTrack.enabled = !initialMutedRef.current && !initialDeafenedRef.current;
+          initTrack.enabled = !mutedRef.current && !deafenedRef.current;
         }
 
         let lastSpeaking = false;
@@ -624,20 +652,25 @@ export function RoomView({
 
       if (!active) return;
 
-      const socket = io(SERVER_URL, { transports: ['websocket'] });
+      const token = getStoredSessionToken();
+      const socket = io(SERVER_URL, {
+        transports: ['websocket', 'polling'],
+        withCredentials: true,
+        auth: token ? { token } : undefined,
+      });
       socketRef.current = socket;
 
       socket.on('connect', () => {
         setConnected(true);
         socket.emit('join-room', {
           roomId: currentRoomIdRef.current,
-          userName,
+          userName: userNameRef.current,
           userId: serverUserIdRef.current,
           avatarUrl: avatarUrlRef.current,
           roomName: initialRoomNameRef.current,
           password: passwordRef.current,
-          muted: initialMutedRef.current,
-          deafened: initialDeafenedRef.current,
+          muted: mutedRef.current,
+          deafened: deafenedRef.current,
         });
       });
 
@@ -674,6 +707,11 @@ export function RoomView({
           if (typeof data.hasPassword === 'boolean') setHasPassword(data.hasPassword);
           if (data.hostId) setHostId(data.hostId);
           setParticipants(data.participants);
+          participantIdsRef.current = new Set(data.participants.map((p) => p.id));
+          // Reset any stale peer connections before creating fresh mesh (e.g. after reconnect)
+          peersRef.current.forEach((pc) => pc.close());
+          peersRef.current.clear();
+          setRemoteAudioStreams({});
           if (data.messages) setMessages(data.messages);
           if (sfxEnabledRef.current) sfx.join();
           data.participants.forEach((p) => createPeer(p.id, true));
@@ -708,6 +746,7 @@ export function RoomView({
       });
 
       socket.on('user-joined', (participant: Participant) => {
+        participantIdsRef.current.add(participant.id);
         setParticipants((prev) =>
           prev.some((p) => p.id === participant.id) ? prev : [...prev, participant]
         );
@@ -715,6 +754,7 @@ export function RoomView({
       });
 
       socket.on('user-left', ({ id }: { id: string }) => {
+        participantIdsRef.current.delete(id);
         setParticipants((prev) => prev.filter((p) => p.id !== id));
         if (sfxEnabledRef.current) sfx.leave();
         const pc = peersRef.current.get(id);
@@ -762,6 +802,7 @@ export function RoomView({
       });
 
       socket.on('webrtc-offer', async ({ from, offer }) => {
+        if (!from || !participantIdsRef.current.has(from)) return;
         const pc = createPeer(from, false);
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(offer));
@@ -775,6 +816,7 @@ export function RoomView({
       });
 
       socket.on('webrtc-answer', async ({ from, answer }) => {
+        if (!from || !participantIdsRef.current.has(from)) return;
         const pc = peersRef.current.get(from);
         if (!pc) return;
         try {
@@ -785,6 +827,7 @@ export function RoomView({
       });
 
       socket.on('webrtc-ice-candidate', async ({ from, candidate }) => {
+        if (!from || !participantIdsRef.current.has(from)) return;
         const pc = peersRef.current.get(from);
         if (!pc || !candidate) return;
         try {
@@ -795,7 +838,7 @@ export function RoomView({
       });
 
       socket.on('webrtc-request-renegotiate', async ({ from }) => {
-        if (!from || !shareStreamRef.current) return;
+        if (!from || !participantIdsRef.current.has(from) || !shareStreamRef.current) return;
         const pc = createPeer(from, false);
         const existingTrackIds = new Set(
           pc.getSenders().map((s) => s.track?.id).filter(Boolean) as string[]
@@ -821,6 +864,7 @@ export function RoomView({
       });
 
       pingInterval = window.setInterval(() => {
+        if (!socket.connected) return;
         const start = Date.now();
         socket.emit('ping-check', start, () => {
           setPingMs(Date.now() - start);
@@ -838,10 +882,59 @@ export function RoomView({
       socketRef.current?.disconnect();
       peersRef.current.forEach((pc) => pc.close());
       peersRef.current.clear();
+      participantIdsRef.current.clear();
       micSessionRef.current?.cleanup();
+      micSessionRef.current = null;
       shareStreamRef.current?.getTracks().forEach((t) => t.stop());
+      shareStreamRef.current = null;
     };
-  }, [userName, selectedMicId, createPeer]);
+  }, [createPeer]);
+
+  // Hot-swap microphone without tearing down the call or unmuting a muted user
+  const prevMicIdRef = useRef<string | undefined>(selectedMicId);
+  useEffect(() => {
+    if (prevMicIdRef.current === selectedMicId) return;
+    prevMicIdRef.current = selectedMicId;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const newSession = await createMicSession(
+          inputProfileRef.current,
+          selectedMicId || undefined
+        );
+        if (cancelled) {
+          newSession.cleanup();
+          return;
+        }
+        const newTrack = newSession.outputStream.getAudioTracks()[0];
+        if (newTrack) {
+          newTrack.enabled = !mutedRef.current && !deafenedRef.current;
+        }
+        const oldSession = micSessionRef.current;
+        const oldTrackId = oldSession?.outputStream.getAudioTracks()[0]?.id;
+        micSessionRef.current = newSession;
+
+        if (newTrack) {
+          for (const pc of peersRef.current.values()) {
+            const sender = pc
+              .getSenders()
+              .find((s) => s.track?.kind === 'audio' && (!oldTrackId || s.track.id === oldTrackId));
+            if (sender) {
+              await sender.replaceTrack(newTrack).catch(() => {});
+            }
+          }
+        }
+        oldSession?.cleanup();
+      } catch {
+        // Keep current mic session on switch failure
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMicId]);
 
   const handleSwitchInputProfile = async (nextProfile: InputProfile) => {
     if (nextProfile === inputProfile) return;

@@ -13,6 +13,7 @@ import type { TypingUser } from './components/TypingIndicator';
 import {
   completeOnboardingOnServer,
   fetchAuthMe,
+  getStoredSessionToken,
   logoutFromServer,
   type AuthUser,
 } from './lib/auth';
@@ -26,6 +27,7 @@ import { CallSidebarDrawer } from './components/CallSidebarDrawer';
 import { applyThemeToDocument } from './lib/theme';
 import {
   buildInviteLink,
+  clearLegacyUnscopedSocialStorage,
   extractInviteCode,
   getOrCreateUserId,
   loadConversations,
@@ -144,14 +146,10 @@ export default function App() {
     }
   });
 
-  // Social state
-  const [friends, setFriends] = useState<PublicUser[]>(() => loadFriends());
-  const [friendRequests, setFriendRequests] = useState<FriendRequest[]>(() =>
-    loadFriendRequests()
-  );
-  const [conversations, setConversations] = useState<Conversation[]>(() =>
-    loadConversations()
-  );
+  // Social state (strictly scoped per authenticated userId)
+  const [friends, setFriends] = useState<PublicUser[]>([]);
+  const [friendRequests, setFriendRequests] = useState<FriendRequest[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [activeRoomConfig, setActiveRoomConfig] = useState<{
     id: string;
@@ -210,6 +208,7 @@ export default function App() {
   // Restore Google session on app startup
   useEffect(() => {
     let active = true;
+    clearLegacyUnscopedSocialStorage();
     fetchAuthMe().then(({ user, googleClientId: cid }) => {
       if (!active) return;
       setGoogleClientId(cid);
@@ -218,6 +217,9 @@ export default function App() {
         setUserName(user.name);
         setUserEmail(user.email);
         setServers(loadServers(user.id));
+        setFriends(loadFriends(user.id));
+        setFriendRequests(loadFriendRequests(user.id));
+        setConversations(loadConversations(user.id));
         const localDone = localStorage.getItem(`kave_tutorial_v1_${user.id}`) === '1';
         setShowTutorial(!user.onboarding_completed && !localDone);
       }
@@ -233,14 +235,38 @@ export default function App() {
     setUserName(user.name);
     setUserEmail(user.email);
     setServers(loadServers(user.id));
+    setFriends(loadFriends(user.id));
+    setFriendRequests(loadFriendRequests(user.id));
+    setConversations(loadConversations(user.id));
     const localDone = localStorage.getItem(`kave_tutorial_v1_${user.id}`) === '1';
     setShowTutorial(!user.onboarding_completed && !localDone);
   }, []);
 
   const handleLogout = useCallback(async () => {
+    socialSocketRef.current?.disconnect();
+    socialSocketRef.current = null;
+    try {
+      (window as unknown as { google?: { accounts?: { id?: { disableAutoSelect?: () => void } } } })
+        .google?.accounts?.id?.disableAutoSelect?.();
+    } catch {
+      // ignore GSI opt-out errors
+    }
     await logoutFromServer();
+    clearLegacyUnscopedSocialStorage();
     setAuthUser(null);
+    setUserName('');
+    setUserEmail('');
+    setFriends([]);
+    setFriendRequests([]);
+    setConversations([]);
     setServers([]);
+    setServerMessages({});
+    setServerMembers({});
+    setServerVoiceParticipants({});
+    setServerTypingUsers({});
+    setDmTypingUsers({});
+    setServerClearedNotice({});
+    setPendingServerAuth(null);
     setActiveServerId(null);
     setActiveConversationId(null);
     setActiveRoomConfig(null);
@@ -318,16 +344,16 @@ export default function App() {
   }, [recentRooms]);
 
   useEffect(() => {
-    saveFriends(friends);
-  }, [friends]);
+    if (authUser?.id) saveFriends(friends, authUser.id);
+  }, [friends, authUser?.id]);
 
   useEffect(() => {
-    saveFriendRequests(friendRequests);
-  }, [friendRequests]);
+    if (authUser?.id) saveFriendRequests(friendRequests, authUser.id);
+  }, [friendRequests, authUser?.id]);
 
   useEffect(() => {
-    saveConversations(conversations);
-  }, [conversations]);
+    if (authUser?.id) saveConversations(conversations, authUser.id);
+  }, [conversations, authUser?.id]);
 
   const upsertFriendAndDm = useCallback(
     (friend: PublicUser) => {
@@ -384,11 +410,16 @@ export default function App() {
     }>
   >(async () => ({ ok: false }));
 
-  // Persistent Socket.IO social & server connection
+  // Persistent Socket.IO social & server connection (only after authentication)
   useEffect(() => {
+    if (authLoading || !authUser?.id) return;
+
+    const token = getStoredSessionToken();
     const socket = io(SERVER_URL, {
       transports: ['websocket', 'polling'],
       reconnection: true,
+      withCredentials: true,
+      auth: token ? { token } : undefined,
     });
     socialSocketRef.current = socket;
 
@@ -740,7 +771,7 @@ export default function App() {
       socket.disconnect();
       socialSocketRef.current = null;
     };
-  }, [upsertFriendAndDm, upsertServer]);
+  }, [authLoading, authUser?.id, upsertFriendAndDm, upsertServer]);
 
   // Re-register & sync user's invited servers whenever userProfile changes
   useEffect(() => {
@@ -770,12 +801,18 @@ export default function App() {
     const cleanId = sanitizeRoomCode(roomId);
     if (!cleanId) return;
 
+    // Leave any active server voice channel before opening a standalone room
+    if (voiceServerId) {
+      setVoiceServerId(null);
+      setServerActiveChannel('text');
+    }
+
     const cleanLabel = label?.trim();
-    let resolvedLabel = cleanLabel;
+    const existingRoom = recentRooms.find((r) => r.id === cleanId);
+    const resolvedLabel = cleanLabel || existingRoom?.label || `Sala #${cleanId}`;
 
     setRecentRooms((prev) => {
       const existing = prev.find((r) => r.id === cleanId);
-      resolvedLabel = cleanLabel || existing?.label || `Sala #${cleanId}`;
       const updated: RecentRoom = {
         id: cleanId,
         label: resolvedLabel,
@@ -789,7 +826,7 @@ export default function App() {
     setRoomSessionKey((k) => k + 1);
     setActiveRoomConfig({
       id: cleanId,
-      name: resolvedLabel || cleanLabel || undefined,
+      name: resolvedLabel,
       password: password?.trim() || undefined,
     });
   };
@@ -1445,69 +1482,6 @@ export default function App() {
     </div>
   );
 
-  if (activeRoomConfig) {
-    return (
-      <>
-        <div className="flex h-full w-full overflow-hidden bg-[var(--kave-bg)]">
-          <ServerRail
-            servers={servers}
-            activeServerId={null}
-            unreadDirectCount={totalDirectUnread}
-            fpsMode={fpsMode}
-            onSelectHome={() => setActiveRoomConfig(null)}
-            onSelectServer={(srv) => handleOpenServer(srv)}
-            onOpenServerModal={() => setShowServerActionModal(true)}
-          />
-          <CallSidebarDrawer
-            userProfile={userProfile}
-            onChangeUserEmail={setUserEmail}
-            onJoinRoom={handleJoinRoom}
-            servers={servers}
-            onOpenServer={handleOpenServer}
-            friends={friends}
-            friendRequests={friendRequests}
-            conversations={conversations}
-            activeConversationId={activeConversationId}
-            onSelectConversation={handleSelectConversation}
-            onOpenDmWithFriend={handleOpenDmWithFriend}
-            onSearchUsers={handleSearchUsers}
-            onSendFriendRequest={handleSendFriendRequest}
-            onRespondFriendRequest={handleRespondFriendRequest}
-            onCreateGroup={handleCreateGroup}
-            onSendDirectMessage={handleSendDirectMessage}
-            onCallInRoom={handleCallInRoom}
-          />
-          <div className="flex-1 min-w-0 h-full">
-            <RoomView
-              key={roomSessionKey}
-              roomId={activeRoomConfig.id}
-              initialRoomName={activeRoomConfig.name}
-              initialPassword={activeRoomConfig.password}
-              onRoomMetaUpdated={handleRoomMetaUpdated}
-              userName={userName || 'Convidado'}
-              avatarUrl={userProfile.avatarUrl}
-              inputProfile={inputProfile}
-              onChangeInputProfile={setInputProfile}
-              selectedMicId={selectedMicId}
-              selectedOutputId={selectedOutputId}
-              fpsMode={fpsMode}
-              onToggleFpsMode={() => setFpsMode((v) => !v)}
-              sfxEnabled={sfxEnabled}
-              onLeave={() => setActiveRoomConfig(null)}
-            />
-          </div>
-        </div>
-        <ServerActionModal
-          isOpen={showServerActionModal}
-          onClose={() => setShowServerActionModal(false)}
-          onCreateServer={handleCreateServer}
-          onJoinServerByInvite={handleJoinServerByInvite}
-        />
-        {passwordModal}
-      </>
-    );
-  }
-
   const activeVoiceControls = useMemo(
     () => ({
       channelName: voiceServer
@@ -1587,6 +1561,69 @@ export default function App() {
             onFinish={() => setShowSplash(false)}
           />
         )}
+      </>
+    );
+  }
+
+  if (activeRoomConfig) {
+    return (
+      <>
+        <div className="flex h-full w-full overflow-hidden bg-[var(--kave-bg)]">
+          <ServerRail
+            servers={servers}
+            activeServerId={null}
+            unreadDirectCount={totalDirectUnread}
+            fpsMode={fpsMode}
+            onSelectHome={() => setActiveRoomConfig(null)}
+            onSelectServer={(srv) => handleOpenServer(srv)}
+            onOpenServerModal={() => setShowServerActionModal(true)}
+          />
+          <CallSidebarDrawer
+            userProfile={userProfile}
+            onChangeUserEmail={setUserEmail}
+            onJoinRoom={handleJoinRoom}
+            servers={servers}
+            onOpenServer={handleOpenServer}
+            friends={friends}
+            friendRequests={friendRequests}
+            conversations={conversations}
+            activeConversationId={activeConversationId}
+            onSelectConversation={handleSelectConversation}
+            onOpenDmWithFriend={handleOpenDmWithFriend}
+            onSearchUsers={handleSearchUsers}
+            onSendFriendRequest={handleSendFriendRequest}
+            onRespondFriendRequest={handleRespondFriendRequest}
+            onCreateGroup={handleCreateGroup}
+            onSendDirectMessage={handleSendDirectMessage}
+            onCallInRoom={handleCallInRoom}
+          />
+          <div className="flex-1 min-w-0 h-full">
+            <RoomView
+              key={roomSessionKey}
+              roomId={activeRoomConfig.id}
+              initialRoomName={activeRoomConfig.name}
+              initialPassword={activeRoomConfig.password}
+              onRoomMetaUpdated={handleRoomMetaUpdated}
+              userName={userName || 'Convidado'}
+              avatarUrl={userProfile.avatarUrl}
+              inputProfile={inputProfile}
+              onChangeInputProfile={setInputProfile}
+              selectedMicId={selectedMicId}
+              selectedOutputId={selectedOutputId}
+              fpsMode={fpsMode}
+              onToggleFpsMode={() => setFpsMode((v) => !v)}
+              sfxEnabled={sfxEnabled}
+              onLeave={() => setActiveRoomConfig(null)}
+            />
+          </div>
+        </div>
+        <ServerActionModal
+          isOpen={showServerActionModal}
+          onClose={() => setShowServerActionModal(false)}
+          onCreateServer={handleCreateServer}
+          onJoinServerByInvite={handleJoinServerByInvite}
+        />
+        {passwordModal}
       </>
     );
   }

@@ -10,6 +10,19 @@ interface UserAvatarProps {
   children?: ReactNode;
 }
 
+function getSafeAvatarSrc(url?: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
 export function UserAvatar({
   name,
   avatarUrl,
@@ -24,8 +37,9 @@ export function UserAvatar({
     setImgFailed(false);
   }, [avatarUrl]);
 
+  const safeSrc = getSafeAvatarSrc(avatarUrl);
   const fallbackClass = getAvatarStyle(name || 'kave');
-  const showImage = Boolean(avatarUrl && !imgFailed);
+  const showImage = Boolean(safeSrc && !imgFailed);
 
   return (
     <span
@@ -36,14 +50,14 @@ export function UserAvatar({
     >
       {showImage ? (
         <img
-          src={avatarUrl!}
+          src={safeSrc!}
           alt={name}
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
           className="h-full w-full rounded-full object-cover"
         />
       ) : (
-        (name || 'K')[0]
+        Array.from(name || 'K')[0]
       )}
       {children}
     </span>
