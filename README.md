@@ -53,9 +53,9 @@ O **Kave** nasce com três pilares claros:
 
 O Kave separa **controle/sinalização** de **mídia** para manter o servidor leve e a transmissão com a menor latência possível:
 
-![Arquitetura do Kave](docs/kave-architecture.svg "Kave — Separação entre plano de controle (Express + Socket.IO no Render) e plano de mídia direta WebRTC P2P")
+[![Arquitetura do Kave](docs/kave-architecture.svg "Clique para abrir a versão interativa com resumo por bloco e PT-BR / EN")](https://luizappelt.github.io/Kave/kave-architecture.html)
 
-> 💡 Para a versão interativa com **resumo ao passar o mouse em cada bloco** e alternância **PT-BR / EN**, abra [`docs/kave-architecture.html`](docs/kave-architecture.html) no navegador (ou publique via GitHub Pages).
+> 💡 **[Abrir diagrama interativo](https://luizappelt.github.io/Kave/kave-architecture.html)** — passe o mouse em cada bloco para ver o resumo técnico e alterne entre **PT-BR / EN**.
 
 <details>
 <summary><strong>Resumo dos componentes da arquitetura</strong></summary>
