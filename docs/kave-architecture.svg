@@ -1,0 +1,195 @@
+<svg viewBox="0 0 1000 564" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="kave-architecture-title kave-architecture-desc">
+  <title id="kave-architecture-title">Kave — Arquitetura do Sistema</title>
+  <desc id="kave-architecture-desc">Arquitetura do Kave separando o plano de controle (Express Auth API, Socket.IO Realtime Hub e persistência em JSON no Render) do plano de mídia direta WebRTC P2P entre o cliente Web/Tauri e os peers remotos via Google STUN.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#a1a8b3"/>
+    </marker>
+    <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#818cf8"/>
+    </marker>
+    <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="100%" height="100%" rx="8" fill="#0b0c0f"/>
+
+  <!-- Zones -->
+  <rect x="32" y="36" width="240" height="396" rx="8"
+        fill="rgba(242,243,245,0.02)" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+  <rect x="72" y="40" width="160" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="152" y="49" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+        text-anchor="middle" letter-spacing="0.14em">CLIENTE · WEB / TAURI</text>
+
+  <rect x="356" y="36" width="288" height="396" rx="8"
+        fill="rgba(242,243,245,0.02)" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+  <rect x="424" y="40" width="128" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="488" y="49" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+        text-anchor="middle" letter-spacing="0.14em">BACKEND · RENDER</text>
+
+  <rect x="728" y="36" width="240" height="264" rx="8"
+        fill="rgba(242,243,245,0.02)" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+  <rect x="784" y="40" width="128" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="848" y="49" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace"
+        text-anchor="middle" letter-spacing="0.14em">EXTERNOS &amp; P2P</text>
+
+  <!-- Arrows -->
+  <line x1="152" y1="144" x2="152" y2="200" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+  <line x1="152" y1="276" x2="152" y2="332" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+  <path d="M 248,216 H 284 Q 292,216 292,208 V 116 Q 292,108 300,108 H 384"
+        fill="none" stroke="#34d399" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+  <line x1="248" y1="240" x2="384" y2="240" stroke="#818cf8" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+  <path d="M 248,360 H 316 Q 324,360 324,352 V 268 Q 324,260 332,260 H 384"
+        fill="none" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+  <line x1="592" y1="96" x2="752" y2="96" stroke="#34d399" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+  <line x1="592" y1="236" x2="752" y2="236" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+  <line x1="488" y1="276" x2="488" y2="332" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+  <path d="M 592,124 H 616 Q 624,124 624,132 V 228 a 8,8 0 0,0 0,16 V 352 Q 624,360 616,360 H 592"
+        fill="none" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+  <path d="M 152,408 V 456 Q 152,464 160,464 H 840 Q 848,464 848,456 V 276"
+        fill="none" stroke="#818cf8" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+  <!-- Arrow labels -->
+  <rect x="160" y="164" width="68" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="194" y="173" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">IPC · TRAY</text>
+
+  <rect x="160" y="296" width="84" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="202" y="305" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">CONTROLE MÍDIA</text>
+
+  <rect x="300" y="160" width="68" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="334" y="169" fill="#34d399" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS AUTH</text>
+
+  <rect x="304" y="220" width="64" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="336" y="229" fill="#818cf8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SOCKET.IO</text>
+
+  <rect x="332" y="296" width="60" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="362" y="305" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SDP · ICE</text>
+
+  <rect x="636" y="76" width="80" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="676" y="85" fill="#34d399" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">VALIDA JWKS</text>
+
+  <rect x="648" y="216" width="76" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="686" y="225" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SINALIZAÇÃO</text>
+
+  <rect x="496" y="296" width="68" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="530" y="305" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SERVIDORES</text>
+
+  <rect x="632" y="160" width="72" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="668" y="169" fill="#8a919b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">USERS.JSON</text>
+
+  <rect x="460" y="444" width="80" height="12" rx="2" fill="#0b0c0f"/>
+  <text x="500" y="453" fill="#818cf8" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">WEBRTC P2P</text>
+
+  <!-- Nodes (com <title> nativo para tooltip ao abrir o SVG diretamente) -->
+  <g>
+    <title>Tauri 2 + Armazenamento Local: app desktop nativo em Rust com bandeja do sistema (tray), atalhos globais de mute/deafen e cache local em localStorage.</title>
+    <rect x="56" y="68" width="192" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="56" y="68" width="192" height="76" rx="6" fill="rgba(242,243,245,0.04)" stroke="#a1a8b3" stroke-width="1"/>
+    <rect x="64" y="76" width="32" height="12" rx="2" fill="transparent" stroke="rgba(161,168,179,0.45)" stroke-width="0.8"/>
+    <text x="80" y="85" fill="#a1a8b3" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">RUST</text>
+    <text x="152" y="108" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Tauri 2 + Armaz. Local</text>
+    <text x="152" y="126" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Tray · Atalhos · Storage</text>
+  </g>
+
+  <g>
+    <title>React 19 + Tailwind CSS 4: interface principal com salas de voz, servidores fixos, lista de amigos, DMs, grupos, onboarding e temas personalizáveis.</title>
+    <rect x="56" y="200" width="192" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="56" y="200" width="192" height="76" rx="6" fill="#111318" stroke="#f2f3f5" stroke-width="1"/>
+    <rect x="64" y="208" width="24" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.40)" stroke-width="0.8"/>
+    <text x="76" y="217" fill="#f2f3f5" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">UI</text>
+    <text x="152" y="240" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">React 19 + Tailwind</text>
+    <text x="152" y="258" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Salas · Servidores · DMs</text>
+  </g>
+
+  <g>
+    <title>Motor de Mídia WebRTC: áudio Opus estéreo, compartilhamento de tela (720p/1080p, 30/60fps) e player de vídeo local com suporte nativo a legendas .srt.</title>
+    <rect x="56" y="332" width="192" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="56" y="332" width="192" height="76" rx="6" fill="rgba(99,102,241,0.12)" stroke="#818cf8" stroke-width="1"/>
+    <rect x="64" y="340" width="28" height="12" rx="2" fill="transparent" stroke="rgba(129,140,248,0.55)" stroke-width="0.8"/>
+    <text x="78" y="349" fill="#818cf8" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">P2P</text>
+    <text x="240" y="400" fill="rgba(129,140,248,0.12)" font-size="28" font-weight="600" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">01</text>
+    <text x="152" y="372" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Motor de Mídia WebRTC</text>
+    <text x="152" y="390" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Opus · Tela · Vídeo .srt</text>
+  </g>
+
+  <g>
+    <title>API de Auth Express 5: valida o id_token do Google via JWKS, emite sessão JWT HS256 em cookie HttpOnly (30 dias) e expõe /auth/* e /health.</title>
+    <rect x="384" y="68" width="208" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="384" y="68" width="208" height="76" rx="6" fill="#111318" stroke="#f2f3f5" stroke-width="1"/>
+    <rect x="392" y="76" width="32" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.40)" stroke-width="0.8"/>
+    <text x="408" y="85" fill="#f2f3f5" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">AUTH</text>
+    <text x="488" y="108" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">API de Auth Express</text>
+    <text x="488" y="126" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">JWT HS256 · /auth/*</text>
+  </g>
+
+  <g>
+    <title>Hub Realtime Socket.IO 4.8: orquestra sinalização WebRTC (offer/answer/ICE), salas de voz, servidores fixos, chat em tempo real, presença online e convites.</title>
+    <rect x="384" y="200" width="208" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="384" y="200" width="208" height="76" rx="6" fill="rgba(99,102,241,0.12)" stroke="#818cf8" stroke-width="1"/>
+    <rect x="392" y="208" width="28" height="12" rx="2" fill="transparent" stroke="rgba(129,140,248,0.55)" stroke-width="0.8"/>
+    <text x="406" y="217" fill="#818cf8" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HUB</text>
+    <text x="584" y="268" fill="rgba(129,140,248,0.12)" font-size="28" font-weight="600" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">02</text>
+    <text x="488" y="240" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Hub Realtime Socket.IO</text>
+    <text x="488" y="258" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Sinalização · Chat · Social</text>
+  </g>
+
+  <g>
+    <title>Persistência em JSON (server/data/): salva contas em users.json, servidores fixos em servers.json e filas offline em pending_queues.json.</title>
+    <rect x="384" y="332" width="208" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="384" y="332" width="208" height="76" rx="6" fill="rgba(242,243,245,0.04)" stroke="#a1a8b3" stroke-width="1"/>
+    <rect x="392" y="340" width="32" height="12" rx="2" fill="transparent" stroke="rgba(161,168,179,0.45)" stroke-width="0.8"/>
+    <text x="408" y="349" fill="#a1a8b3" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">DATA</text>
+    <text x="488" y="372" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Persistência em JSON</text>
+    <text x="488" y="390" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">users · servers · queues</text>
+  </g>
+
+  <g>
+    <title>Google Identity (OAuth 2.0): provedor de login que expõe chaves públicas JWKS para verificação criptográfica dos tokens no servidor.</title>
+    <rect x="752" y="68" width="192" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="752" y="68" width="192" height="76" rx="6" fill="rgba(242,243,245,0.03)" stroke="rgba(242,243,245,0.30)" stroke-width="1"/>
+    <rect x="760" y="76" width="28" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.22)" stroke-width="0.8"/>
+    <text x="774" y="85" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+    <text x="848" y="108" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Google Identity</text>
+    <text x="848" y="126" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">OAuth 2.0 · JWKS</text>
+  </g>
+
+  <g>
+    <title>Peers Remotos &amp; Google STUN: outros participantes da sala conectados via WebRTC P2P direto, com STUN público do Google para descoberta de NAT.</title>
+    <rect x="752" y="200" width="192" height="76" rx="6" fill="#0b0c0f"/>
+    <rect x="752" y="200" width="192" height="76" rx="6" fill="rgba(242,243,245,0.03)" stroke="rgba(242,243,245,0.30)" stroke-width="1"/>
+    <rect x="760" y="208" width="32" height="12" rx="2" fill="transparent" stroke="rgba(242,243,245,0.22)" stroke-width="0.8"/>
+    <text x="776" y="217" fill="#8a919b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PEER</text>
+    <text x="848" y="240" fill="#f2f3f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Peers &amp; Google STUN</text>
+    <text x="848" y="258" fill="#a1a8b3" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">stun.l.google.com:19302</text>
+  </g>
+
+  <!-- Legend strip -->
+  <line x1="32" y1="496" x2="968" y2="496" stroke="rgba(242,243,245,0.10)" stroke-width="0.8"/>
+  <text x="32" y="512" fill="#a1a8b3" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGENDA</text>
+
+  <rect x="32" y="528" width="14" height="10" rx="2" fill="rgba(99,102,241,0.12)" stroke="#818cf8" stroke-width="1"/>
+  <text x="52" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Núcleo focal</text>
+
+  <rect x="136" y="528" width="14" height="10" rx="2" fill="#111318" stroke="#f2f3f5" stroke-width="1"/>
+  <text x="156" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">App / API</text>
+
+  <rect x="232" y="528" width="14" height="10" rx="2" fill="rgba(242,243,245,0.04)" stroke="#a1a8b3" stroke-width="1"/>
+  <text x="252" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Armaz.</text>
+
+  <rect x="312" y="528" width="14" height="10" rx="2" fill="rgba(242,243,245,0.03)" stroke="rgba(242,243,245,0.30)" stroke-width="1"/>
+  <text x="332" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Externo / Peer</text>
+
+  <line x1="440" y1="534" x2="468" y2="534" stroke="#818cf8" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+  <text x="476" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Fluxo P2P</text>
+
+  <line x1="572" y1="534" x2="600" y2="534" stroke="#34d399" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+  <text x="608" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">HTTPS / OAuth</text>
+
+  <line x1="712" y1="534" x2="740" y2="534" stroke="#a1a8b3" stroke-width="1.2" marker-end="url(#arrow)"/>
+  <text x="748" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Interno</text>
+
+  <line x1="820" y1="534" x2="848" y2="534" stroke="#a1a8b3" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+  <text x="856" y="536" fill="#a1a8b3" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Assínc. / IPC</text>
+</svg>

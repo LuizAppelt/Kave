@@ -30,21 +30,22 @@ O **Kave** nasce com três pilares claros:
 ## Principais Funcionalidades
 
 ### Foco em Performance & Jogos
-- **App Desktop ultraleve (Tauri + Rust)**: inicialização rápida e baixo impacto em FPS/RAM durante sessões de jogo.
-- **Áudio e vídeo WebRTC P2P**: comunicação direta entre os participantes com baixa latência.
+- **App Desktop ultraleve (Tauri 2 + Rust)**: inicialização rápida, bandeja do sistema (*tray*), minimização silenciosa ao fechar e baixo impacto em FPS/RAM durante jogos.
+- **Atalhos globais in-game**: controle rápido de microfone (`Ctrl+Shift+M`) e deafen (`Ctrl+Shift+D`) mesmo em jogos em tela cheia.
+- **Áudio e vídeo WebRTC P2P**: comunicação direta entre os participantes com áudio Opus estéreo e baixa latência.
 - **Monitoramento de conexão em tempo real**: métricas WebRTC (latência/ping e status da chamada) visíveis na interface.
-- **Controle fino de áudio**: mute, deafen, controle de volume individual por participante e efeitos sonoros de feedback.
+- **Controle fino de áudio**: mute, deafen, perfis de entrada (isolamento de voz/normal), controle de volume individual por participante e efeitos sonoros de feedback.
 
 ### Watch Party & Transmissão
-- **Compartilhamento de tela**: transmita jogos, janelas ou a tela inteira diretamente na sala.
+- **Compartilhamento de tela configurável**: transmita jogos, janelas ou a tela inteira com seleção de resolução (`720p`/`1080p`) e taxa de quadros (`30`/`60 FPS`).
 - **Player de vídeo local embutido**: selecione um arquivo de vídeo do seu PC e transmita diretamente no player da sala.
-- **Suporte a legendas `.srt`**: carregue arquivos `.srt` locais sincronizados com o player.
+- **Suporte a legendas `.srt`**: carregue arquivos `.srt` locais convertidos e sincronizados automaticamente no player.
 
-### Experiência Social
-- **Sistema de amigos e presença online**: adicione amigos, veja quem está online e acompanhe o status em tempo real.
-- **Convites diretos para salas**: chame amigos para sua sala com um clique ou compartilhe o código da sala.
-- **Chat integrado**: troca de mensagens em tempo real na sala com detecção automática de links clicáveis.
-- **Temas personalizáveis**: alterne o visual do app conforme sua preferência.
+### Experiência Social & Servidores
+- **Login com Google OAuth 2.0**: autenticação verificada via JWKS com sessão JWT persistente (`HttpOnly` cookie de 30 dias) e onboarding guiado.
+- **Servidores fixos**: crie ou entre via convite (com senha opcional) em servidores persistentes com canais dedicados de texto e voz.
+- **Amigos, DMs e grupos**: adicione amigos, acompanhe presença online em tempo real, indicador de digitação, envio de imagens e convites diretos para salas.
+- **Temas personalizáveis**: 4 temas prontos (*Graphite Indigo*, *Obsidian Amber*, *Ember*, *Emerald*) além de paleta customizada.
 
 ---
 
@@ -52,24 +53,22 @@ O **Kave** nasce com três pilares claros:
 
 O Kave separa **controle/sinalização** de **mídia** para manter o servidor leve e a transmissão com a menor latência possível:
 
-```mermaid
-flowchart LR
-    subgraph ClientA["Cliente A (Web / Tauri Desktop)"]
-        UI_A["React + Tailwind"]
-        RTC_A["WebRTC (Áudio / Tela / Vídeo Local)"]
-    end
+![Arquitetura do Kave](docs/kave-architecture.svg "Kave — Separação entre plano de controle (Express + Socket.IO no Render) e plano de mídia direta WebRTC P2P")
 
-    subgraph ClientB["Cliente B (Web / Tauri Desktop)"]
-        UI_B["React + Tailwind"]
-        RTC_B["WebRTC (Áudio / Tela / Vídeo Local)"]
-    end
+> 💡 Para a versão interativa com **resumo ao passar o mouse em cada bloco** e alternância **PT-BR / EN**, abra [`docs/kave-architecture.html`](docs/kave-architecture.html) no navegador (ou publique via GitHub Pages).
 
-    Server["Servidor Node.js (Express + Socket.IO)<br/>Salas • Sinalização • Chat • Presença • Convites"]
+<details>
+<summary><strong>Resumo dos componentes da arquitetura</strong></summary>
 
-    UI_A <-->|"Socket.IO (Sinalização, Chat, Social)"| Server
-    UI_B <-->|"Socket.IO (Sinalização, Chat, Social)"| Server
-    RTC_A <-->|"WebRTC P2P (Baixa Latência)"| RTC_B
-```
+- **Tauri 2 + Armazenamento Local (`client/src-tauri`)**: shell desktop nativo em Rust com bandeja do sistema (*tray*), atalhos globais (`Ctrl+Shift+M` / `Ctrl+Shift+D`) e cache local em `localStorage`.
+- **React 19 + Tailwind (`client/src`)**: interface principal com salas de voz, servidores fixos, amigos, DMs, grupos, onboarding e temas.
+- **Motor de Mídia WebRTC (`RoomView` / `lib/audio.ts` / `lib/srt.ts`)**: plano de mídia P2P direto com áudio Opus estéreo, transmissão de tela (`720p`/`1080p`, `30`/`60 FPS`) e vídeo local com legendas `.srt`.
+- **API de Auth Express (`server/index.js`)**: valida o `id_token` do Google via JWKS, emite sessão JWT HS256 (`kave_session`) e expõe `/auth/*` e `/health`.
+- **Hub Realtime Socket.IO (`server/index.js`)**: orquestra sinalização WebRTC (`offer`/`answer`/`ice-candidate`), salas de voz, servidores fixos, chat em tempo real, presença online e convites.
+- **Persistência em JSON (`server/data/`)**: armazena contas (`users.json`), servidores fixos (`servers.json`) e filas offline (`pending_queues.json`).
+- **Google Identity & STUN**: verificação OAuth 2.0 via JWKS e servidores STUN públicos (`stun.l.google.com:19302`) para travessia NAT entre peers.
+
+</details>
 
 ---
 
@@ -87,15 +86,17 @@ flowchart LR
 
 ```text
 Kave/
-├── client/                  # Frontend (React 19 + Vite + Tailwind CSS)
+├── client/                  # Frontend (React 19 + Vite + Tailwind CSS 4)
 │   ├── public/              # Assets públicos (favicon)
 │   ├── src/
-│   │   ├── components/      # HomeView, RoomView, ChatPanel, FriendsModal, CallSidebarDrawer, KaveLogo
-│   │   ├── lib/             # audio, sfx, srt, social, tauri, theme, webrtcStats
+│   │   ├── components/      # HomeView, RoomView, ServerView, ServerRail, LoginScreen, ScreenShareModal, ChatPanel, FriendsModal, OnboardingTour, UserSettingsModal...
+│   │   ├── lib/             # auth, audio, imageUpload, sfx, srt, social, tauri, theme, webrtcStats
 │   │   ├── App.tsx          # Fluxo principal da aplicação
 │   │   └── types.ts         # Tipagens compartilhadas
-│   └── src-tauri/           # Aplicação desktop nativa em Rust (Tauri)
-├── server/                  # Servidor de sinalização, salas, chat e presença (Express + Socket.IO)
+│   └── src-tauri/           # Aplicação desktop nativa em Rust (Tauri 2 + Tray + Global Shortcuts)
+├── docs/                    # Diagramas de arquitetura (.svg para README e .html interativo PT-BR/EN)
+├── server/                  # Servidor Express 5 + Socket.IO 4.8 (Auth Google, Sinalização, Salas, Servidores e Social)
+│   ├── data/                # Persistência em JSON (users.json, servers.json, pending_queues.json)
 │   └── index.js
 └── render.yaml              # Blueprint de deploy do servidor no Render
 ```
@@ -128,7 +129,10 @@ cp client/.env.example client/.env
 | Arquivo | Variável | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
 | `server/.env` | `PORT` | `3001` | Porta HTTP/Socket.IO do servidor |
-| `client/.env` | `VITE_SERVER_URL` | `http://localhost:3001` | URL do servidor de sinalização |
+| `server/.env` | `GOOGLE_CLIENT_ID` | *(obrigatório para login)* | Client ID OAuth 2.0 do Google Cloud Console |
+| `server/.env` | `JWT_SECRET` | *(dev fallback)* | Chave secreta para assinatura dos cookies de sessão JWT |
+| `client/.env` | `VITE_SERVER_URL` | `http://localhost:3001` | URL do servidor de sinalização e autenticação |
+| `client/.env` | `VITE_GOOGLE_CLIENT_ID` | *(opcional)* | Mesmo Client ID do Google (fallback se não servido via `/auth/me`) |
 
 ### 3. Inicie o servidor
 ```bash
@@ -159,15 +163,17 @@ npm run tauri dev
 
 ## Deploy do Servidor (Render)
 
-O projeto já inclui um arquivo [`render.yaml`](render.yaml) configurado na raiz para subir o servidor de sinalização diretamente no **Render** via Blueprint. Após o deploy, basta apontar `VITE_SERVER_URL` no cliente para a URL pública gerada.
+O projeto já inclui um arquivo [`render.yaml`](render.yaml) configurado na raiz para subir o servidor de sinalização diretamente no **Render** via Blueprint. Após o deploy, configure `GOOGLE_CLIENT_ID` e `JWT_SECRET` no painel do Render e aponte `VITE_SERVER_URL` no cliente para a URL pública gerada.
 
 ---
 
 ## Roadmap
 
-- [ ] Atalhos globais de teclado (Push-to-Talk e Mute rápido durante jogos)
+- [x] Atalhos globais de teclado para Mute (`Ctrl+Shift+M`) e Deafen (`Ctrl+Shift+D`) + bandeja do sistema
+- [x] Seleção de resolução (`720p`/`1080p`) e FPS (`30`/`60`) na transmissão de tela
+- [ ] Push-to-Talk configurável e atalhos personalizáveis
 - [ ] Overlay leve in-game
-- [ ] Ajuste de bitrate/FPS dedicado na transmissão de tela
+- [ ] Ajuste fino de bitrate na transmissão de tela
 - [ ] Sincronização avançada de playback no player local
 
 ---
