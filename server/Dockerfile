@@ -6,8 +6,9 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-# Copy server source
+# Copy server source and ensure writable runtime directories for non-root user
 COPY . .
+RUN mkdir -p /app/uploads /app/data && chown -R node:node /app/uploads /app/data
 
 ENV NODE_ENV=production
 ENV PORT=3001

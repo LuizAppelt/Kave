@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
@@ -7,7 +8,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-export const LOCAL_UPLOADS_DIR = path.join(__dirname, 'uploads');
+export let LOCAL_UPLOADS_DIR = path.join(__dirname, 'uploads');
 
 export const ALLOWED_IMAGE_MIMES = new Map([
   ['image/png', 'png'],
@@ -42,8 +43,13 @@ export function initStorage() {
     return { mode: 'r2' };
   }
 
-  fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
-  console.log('[kave-storage] R2 não configurado — usando armazenamento HTTP local em server/uploads/.');
+  try {
+    fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
+  } catch {
+    LOCAL_UPLOADS_DIR = path.join(os.tmpdir(), 'kave-uploads');
+    fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
+  }
+  console.log(`[kave-storage] R2 não configurado — usando armazenamento HTTP local em ${LOCAL_UPLOADS_DIR}.`);
   return { mode: 'local' };
 }
 
